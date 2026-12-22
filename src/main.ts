@@ -1,0 +1,1804 @@
+import './styles/main.css';
+import { registerSW } from 'virtual:pwa-register';
+import { inspectExifMetadata } from './engine/exif';
+import { formatBytes, inspectImageHeader } from './engine/formatDetect';
+import { generateSampleImage } from './engine/sampleGenerator';
+import { outputStorage } from './engine/storage';
+import { ConversionWorkerPool, type PoolTelemetry } from './engine/workerPool';
+import { createStreamingZip } from './engine/zipExporter';
+import {
+  FORMAT_SPECS,
+  type ConversionOptions,
+  type EngineSettings,
+  type FileItem,
+  type FitStrategy,
+  type OutputFormat,
+  type ResizeMode,
+} from './types/converter';
+import { openCompareModal } from './ui/compareModal';
+import { createSafeThumbnail, createThumbnailFromBlob } from './ui/thumbnails';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
+
+const CORE_FORMATS: OutputFormat[] = ['webp', 'avif', 'jpeg', 'png'];
+const EXTENDED_FORMATS: OutputFormat[] = ['jxl', 'tiff', 'gif', 'bmp', 'ico', 'svg'];
+const ICO_SIZE_OPTIONS = [16, 32, 48, 64, 128, 256];
+
+const HARDWARE_CORES = Math.max(
+  1,
+  Math.min(8, typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4),
+);
+const DEFAULT_WORKERS = Math.max(1, Math.min(4, HARDWARE_CORES));
+
+const options: ConversionOptions = {
+  format: 'webp',
+  quality: 82,
+  lossless: false,
+  effort: 4,
+  useMozJpeg: true,
+  optimizePng: true,
+  resizeMode: 'original',
+  maxWidth: 1920,
+  maxHeight: 1080,
+  scalePercent: 50,
+  fitStrategy: 'contain',
+  matteColor: '#ffffff',
+  stripMetadata: true,
+  icoSizes: [16, 32, 48, 64, 128, 256],
+};
+
+const engineSettings: EngineSettings = {
+  maxWorkers: DEFAULT_WORKERS,
+  memoryBudgetMB: 1024,
+};
+
+const workerPool = new ConversionWorkerPool(engineSettings);
+
+let items: FileItem[] = [];
+let telemetry: PoolTelemetry = {
+  activeWorkers: 0,
+  maxWorkers: engineSettings.maxWorkers,
+  activeMemoryMB: 0,
+  budgetMemoryMB: engineSettings.memoryBudgetMB,
+  queuedJobs: 0,
+  throttledForMemory: false,
+};
+
+let offlineReady = false;
+let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+let opfsReady = false;
+let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+let settingsDirtySinceRun = false;
+let isZipping = false;
+let zipProgressLabel = '';
+let generatingSample: 'studio' | 'big-6k' | null = null;
+
+// ---- Utilities ----
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function generateId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `pf-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function setVisible(el: HTMLElement | null, visible: boolean): void {
+  if (!el) return;
+  el.style.display = visible ? '' : 'none';
+}
+
+function stripExtension(name: string): string {
+  const idx = name.lastIndexOf('.');
+  return idx > 0 ? name.slice(0, idx) : name;
+}
+
+function formatCode(fmt: string): string {
+  if (fmt === 'jpeg') return 'JPG';
+  if (fmt === 'unknown') return 'IMG';
+  return fmt.toUpperCase();
+}
+
+function effortLabel(effort: number): string {
+  if (effort <= 2) return `${effort} · Fast`;
+  if (effort <= 5) return `${effort} · Balanced`;
+  if (effort <= 7) return `${effort} · High`;
+  return `${effort} · Max`;
+}
+
+function triggerDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function showToast(message: string, durationMs = 3200): void {
+  const stack = document.getElementById('toast-stack');
+  if (!stack) return;
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.setAttribute('role', 'status');
+  toast.textContent = message;
+  stack.appendChild(toast);
+
+  window.setTimeout(() => {
+    toast.style.transition = 'opacity 180ms ease, transform 180ms ease';
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(6px)';
+    window.setTimeout(() => toast.remove(), 200);
+  }, durationMs);
+}
+
+function getFormatCaptionNote(format: OutputFormat): string {
+  switch (format) {
+    case 'tiff':
+      return 'Archival uncompressed RGBA TIFF via UTIF2 — no quality loss.';
+    case 'gif':
+      return 'Quantized 256-color palette with alpha support via gifenc.';
+    case 'bmp':
+      return 'Uncompressed 24-bit Windows bitmap composited over matte color.';
+    case 'svg':
+      return 'Self-contained SVG document wrapping an embedded PNG raster viewBox.';
+    default:
+      return '';
+  }
+}
+
+// ---- Recursive Drop Traversal ----
+
+async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
+  const dtItems = Array.from(dataTransfer.items ?? []);
+  const entries = dtItems
+    .map((item) => item.webkitGetAsEntry?.())
+    .filter((entry): entry is FileSystemEntry => entry != null);
+
+  if (entries.length === 0) {
+    return Array.from(dataTransfer.files ?? []);
+  }
+
+  const collected: File[] = [];
+
+  async function walk(entry: FileSystemEntry): Promise<void> {
+    if (entry.isFile) {
+      await new Promise<void>((resolve) => {
+        (entry as FileSystemFileEntry).file(
+          (file) => {
+            collected.push(file);
+            resolve();
+          },
+          () => resolve(),
+        );
+      });
+    } else if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      await new Promise<void>((resolve) => {
+        const readBatch = (): void => {
+          reader.readEntries(
+            async (batch) => {
+              if (batch.length === 0) {
+                resolve();
+                return;
+              }
+              for (const child of batch) {
+                await walk(child);
+              }
+              readBatch();
+            },
+            () => resolve(),
+          );
+        };
+        readBatch();
+      });
+    }
+  }
+
+  for (const entry of entries) {
+    await walk(entry);
+  }
+  return collected;
+}
+
+// ---- Initial Static Shell Mount ----
+
+function mountApp(): void {
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  root.innerHTML = `
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <div class="brand-mark" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="4" />
+                <path d="M9 3v18M3 9h18" />
+                <circle cx="15.5" cy="15.5" r="2.5" fill="currentColor" stroke="none" />
+              </svg>
+            </div>
+            <div class="brand-title-group">
+              <h1 class="brand-title">PixelForge</h1>
+              <span class="brand-sub">Client-Side Big-File Image Converter</span>
+            </div>
+          </div>
+
+          <div class="runtime-strip" aria-label="Runtime status">
+            <span class="stat-chip" id="runtime-online-chip">
+              <span class="status-dot" id="runtime-status-dot"></span>
+              <span id="runtime-status-text">Online</span>
+            </span>
+            <span class="stat-chip mono" id="runtime-workers-chip">
+              Workers <strong id="runtime-workers-val">0/${engineSettings.maxWorkers}</strong>
+            </span>
+            <span class="stat-chip" id="runtime-storage-chip">
+              <strong id="runtime-storage-val">Checking storage…</strong>
+            </span>
+            <span class="stat-chip">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="11" width="18" height="11" rx="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+              Zero uploads · 100% local
+            </span>
+            <button type="button" id="install-pwa-btn" class="btn btn-dark btn-sm" style="display: none;">
+              Install App
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="workbench">
+        <section class="main-column" aria-label="Image workspace">
+          <div class="dropzone" id="dropzone">
+            <input
+              type="file"
+              id="file-input"
+              multiple
+              accept="image/*,.heic,.heif,.hif,.jxl,.tif,.tiff,.avif,.webp,.ico,.bmp,.svg"
+              style="display: none;"
+            />
+            <input
+              type="file"
+              id="folder-input"
+              multiple
+              webkitdirectory
+              style="display: none;"
+            />
+
+            <div class="dropzone-lead">
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+              </div>
+              <div>
+                <h2 id="dropzone-heading">Drop images or folders to convert locally</h2>
+                <p id="dropzone-subtext">
+                  Paste from clipboard (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>) or pick files — big-file safe with adaptive RAM budgeting.
+                </p>
+                <div class="dropzone-formats mono" id="dropzone-formats">
+                  PNG · JPEG · WebP · AVIF · JPEG XL · HEIC · TIFF · GIF · BMP · ICO · SVG
+                </div>
+              </div>
+            </div>
+
+            <div class="dropzone-actions">
+              <button type="button" id="pick-files-btn" class="btn btn-dark">
+                Select Files
+              </button>
+              <button type="button" id="pick-folder-btn" class="btn">
+                Select Folder
+              </button>
+              <button type="button" id="sample-hd-btn" class="btn btn-ghost">
+                Try HD Studio Sample
+              </button>
+              <button type="button" id="sample-6k-btn" class="btn btn-ghost">
+                6K Big-File Test (22 MP)
+              </button>
+            </div>
+          </div>
+
+          <div class="telemetry-bar" id="telemetry-bar" style="display: none;">
+            <div class="telemetry-metrics">
+              <div class="telemetry-item">
+                <span class="telemetry-label">Queue</span>
+                <span class="telemetry-value mono" id="tel-queue-count">0 files</span>
+              </div>
+              <div class="telemetry-item">
+                <span class="telemetry-label">Payload</span>
+                <span class="telemetry-value mono" id="tel-bytes">0 B</span>
+              </div>
+              <div class="telemetry-item" id="tel-savings-wrap" style="display: none;">
+                <span class="telemetry-label">Net Savings</span>
+                <span class="telemetry-value mono savings" id="tel-savings">0%</span>
+              </div>
+              <div class="memory-meter">
+                <div class="telemetry-item">
+                  <span class="telemetry-label" id="tel-ram-label">RAM Budget</span>
+                  <span class="telemetry-value mono" id="tel-ram-value">0 / ${engineSettings.memoryBudgetMB} MB</span>
+                </div>
+                <div class="memory-track" aria-hidden="true">
+                  <div class="memory-fill" id="tel-ram-fill" style="width: 0%;"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="batch-actions">
+              <button type="button" id="batch-convert-btn" class="btn btn-primary btn-sm">
+                Convert All
+              </button>
+              <button type="button" id="batch-zip-btn" class="btn btn-dark btn-sm" disabled>
+                Download ZIP
+              </button>
+              <button type="button" id="batch-clear-btn" class="btn btn-danger-ghost btn-sm">
+                Clear All
+              </button>
+            </div>
+          </div>
+
+          <div class="queue-panel" id="queue-panel" style="display: none;">
+            <div class="queue-header">
+              <div class="queue-header-title">
+                <span>Conversion Queue</span>
+                <span class="badge mono" id="queue-count-badge">0</span>
+              </div>
+              <span class="section-hint mono" id="queue-target-summary">Target: WebP · Q82</span>
+            </div>
+            <ul class="queue-list" id="queue-list"></ul>
+          </div>
+
+          <section class="arch-note" aria-label="Architecture highlights">
+            <div class="arch-pillar">
+              <h3>Single-Threaded WASM Worker Pool</h3>
+              <p>
+                Runs independent WebAssembly codecs across parallel Web Workers for multi-core speed with zero SharedArrayBuffer or COOP/COEP header requirements — works directly on GitHub Pages.
+              </p>
+            </div>
+            <div class="arch-pillar">
+              <h3>Big-File Memory Budget + OPFS Staging</h3>
+              <p>
+                Estimates uncompressed pixel working RAM per image, automatically throttles concurrency on 20–100+ MP files, and stages converted outputs to Origin Private File System off the JS heap.
+              </p>
+            </div>
+            <div class="arch-pillar">
+              <h3>Zero-Server Offline PWA</h3>
+              <p>
+                Every decode, resize, EXIF strip, and streaming ZIP archive executes strictly in your browser. Installable as a standalone app with cached codecs for offline conversion.
+              </p>
+            </div>
+          </section>
+        </section>
+
+        <aside class="inspector" aria-label="Conversion settings">
+          <div class="inspector-section">
+            <div class="section-head">
+              <h2 class="section-title">Output Format</h2>
+              <span class="section-hint mono" id="inspector-ext-hint">.webp</span>
+            </div>
+
+            <p class="format-group-label">Core Web</p>
+            <div class="format-grid" id="core-format-grid">
+              ${CORE_FORMATS.map(
+                (fmt) => `
+                  <button
+                    type="button"
+                    id="format-btn-${fmt}"
+                    class="format-btn${fmt === options.format ? ' active' : ''}"
+                    data-format="${fmt}"
+                    aria-pressed="${fmt === options.format}"
+                  >
+                    ${FORMAT_SPECS[fmt].label}
+                  </button>
+                `,
+              ).join('')}
+            </div>
+
+            <p class="format-group-label">Extended</p>
+            <div class="format-grid extended" id="extended-format-grid">
+              ${EXTENDED_FORMATS.map(
+                (fmt) => `
+                  <button
+                    type="button"
+                    id="format-btn-${fmt}"
+                    class="format-btn${fmt === options.format ? ' active' : ''}"
+                    data-format="${fmt}"
+                    aria-pressed="${fmt === options.format}"
+                  >
+                    ${FORMAT_SPECS[fmt].label}
+                  </button>
+                `,
+              ).join('')}
+            </div>
+
+            <div class="format-caption" id="format-caption">
+              <strong id="format-engine-label">${FORMAT_SPECS[options.format].engineLabel}</strong>
+              <span id="format-hint-label">${FORMAT_SPECS[options.format].hint}</span>
+            </div>
+          </div>
+
+          <div class="inspector-section" id="compression-section">
+            <div class="section-head">
+              <h2 class="section-title">Quality &amp; Compression</h2>
+              <span class="section-hint" id="compression-hint">Codec tuning</span>
+            </div>
+
+            <div class="control-row" id="quality-row">
+              <div class="control-label-row">
+                <label for="opt-quality">Quality</label>
+                <span class="control-value" id="opt-quality-val">${options.quality}%</span>
+              </div>
+              <input
+                type="range"
+                id="opt-quality"
+                min="1"
+                max="100"
+                step="1"
+                value="${options.quality}"
+              />
+            </div>
+
+            <div class="control-row" id="effort-row">
+              <div class="control-label-row">
+                <label for="opt-effort">Compression Effort</label>
+                <span class="control-value" id="opt-effort-val">${effortLabel(options.effort)}</span>
+              </div>
+              <input
+                type="range"
+                id="opt-effort"
+                min="1"
+                max="9"
+                step="1"
+                value="${options.effort}"
+              />
+            </div>
+
+            <div class="toggle-row" id="lossless-row">
+              <div class="toggle-text">
+                <label class="toggle-title" for="opt-lossless">Lossless Encoding</label>
+                <span class="toggle-desc">Exact bit-for-bit pixel preservation</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="opt-lossless" ${options.lossless ? 'checked' : ''} />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row" id="mozjpeg-row" style="display: none;">
+              <div class="toggle-text">
+                <label class="toggle-title" for="opt-mozjpeg">MozJPEG WASM Encoder</label>
+                <span class="toggle-desc">Higher compression ratio vs native canvas JPEG</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="opt-mozjpeg" ${options.useMozJpeg ? 'checked' : ''} />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row" id="oxipng-row" style="display: none;">
+              <div class="toggle-text">
+                <label class="toggle-title" for="opt-oxipng">OxiPNG Lossless Optimizer</label>
+                <span class="toggle-desc">WASM PNG recompression without quality loss</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="opt-oxipng" ${options.optimizePng ? 'checked' : ''} />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="control-row" id="ico-sizes-row" style="display: none;">
+              <div class="control-label-row">
+                <span>Icon Resolutions (px)</span>
+                <span class="control-value" id="opt-ico-count">${options.icoSizes.length} sizes</span>
+              </div>
+              <div class="ico-size-grid" id="ico-size-grid">
+                ${ICO_SIZE_OPTIONS.map(
+                  (sz) => `
+                    <label class="ico-chip mono" for="opt-ico-${sz}">
+                      <input
+                        type="checkbox"
+                        id="opt-ico-${sz}"
+                        value="${sz}"
+                        ${options.icoSizes.includes(sz) ? 'checked' : ''}
+                      />
+                      ${sz}
+                    </label>
+                  `,
+                ).join('')}
+              </div>
+            </div>
+
+            <p class="toggle-desc" id="fixed-codec-note" style="display: none; margin: 0;"></p>
+          </div>
+
+          <div class="inspector-section">
+            <div class="section-head">
+              <h2 class="section-title">Resize &amp; Canvas</h2>
+              <span class="section-hint" id="resize-hint">Keep original</span>
+            </div>
+
+            <div class="control-row">
+              <div class="segmented" role="group" aria-label="Resize mode" id="resize-mode-group">
+                <button type="button" id="resize-mode-original" data-resize="original" class="active">Original</button>
+                <button type="button" id="resize-mode-fit" data-resize="fit">Fit</button>
+                <button type="button" id="resize-mode-exact" data-resize="exact">Exact</button>
+                <button type="button" id="resize-mode-percent" data-resize="percent">Scale %</button>
+              </div>
+            </div>
+
+            <div class="control-row" id="resize-dims-row" style="display: none;">
+              <div class="input-pair">
+                <div class="field-group">
+                  <label for="opt-max-width" id="opt-max-width-label">Max Width (px)</label>
+                  <input
+                    type="number"
+                    id="opt-max-width"
+                    class="text-input mono"
+                    min="1"
+                    max="16384"
+                    step="1"
+                    value="${options.maxWidth}"
+                  />
+                </div>
+                <div class="field-group">
+                  <label for="opt-max-height" id="opt-max-height-label">Max Height (px)</label>
+                  <input
+                    type="number"
+                    id="opt-max-height"
+                    class="text-input mono"
+                    min="1"
+                    max="16384"
+                    step="1"
+                    value="${options.maxHeight}"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div class="control-row" id="resize-fit-row" style="display: none;">
+              <div class="field-group">
+                <label for="opt-fit-strategy">Fit Strategy</label>
+                <select id="opt-fit-strategy" class="select-input">
+                  <option value="contain" ${options.fitStrategy === 'contain' ? 'selected' : ''}>Contain (fit inside box)</option>
+                  <option value="cover" ${options.fitStrategy === 'cover' ? 'selected' : ''}>Cover (center crop)</option>
+                  <option value="stretch" ${options.fitStrategy === 'stretch' ? 'selected' : ''}>Stretch (exact fill)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="control-row" id="resize-percent-row" style="display: none;">
+              <div class="control-label-row">
+                <label for="opt-scale-percent">Scale Percentage</label>
+                <span class="control-value" id="opt-scale-percent-val">${options.scalePercent}%</span>
+              </div>
+              <input
+                type="range"
+                id="opt-scale-percent"
+                min="10"
+                max="200"
+                step="5"
+                value="${options.scalePercent}"
+              />
+            </div>
+
+            <div class="color-row" id="matte-color-row" style="display: none;">
+              <div class="toggle-text">
+                <label class="toggle-title" for="opt-matte-color">Background Matte</label>
+                <span class="toggle-desc">Fills transparent regions for opaque output</span>
+              </div>
+              <div class="color-picker-wrap">
+                <span class="mono section-hint" id="opt-matte-hex">${options.matteColor.toUpperCase()}</span>
+                <input
+                  type="color"
+                  id="opt-matte-color"
+                  class="color-input"
+                  value="${options.matteColor}"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="inspector-section">
+            <div class="section-head">
+              <h2 class="section-title">Big-File Protection &amp; Privacy</h2>
+              <span class="section-hint">Runtime</span>
+            </div>
+
+            <div class="control-row">
+              <div class="toggle-row">
+                <div class="toggle-text">
+                  <label class="toggle-title" for="opt-strip-metadata">Strip EXIF &amp; metadata</label>
+                  <span class="toggle-desc" id="strip-metadata-desc">
+                    Removes GPS location, camera model &amp; software tags
+                  </span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="opt-strip-metadata" ${options.stripMetadata ? 'checked' : ''} />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-row">
+                <label for="engine-workers">Parallel Workers</label>
+                <span class="control-value" id="engine-workers-val">${engineSettings.maxWorkers} / ${HARDWARE_CORES} cores</span>
+              </div>
+              <input
+                type="range"
+                id="engine-workers"
+                min="1"
+                max="${HARDWARE_CORES}"
+                step="1"
+                value="${engineSettings.maxWorkers}"
+              />
+            </div>
+
+            <div class="control-row">
+              <div class="field-group">
+                <label for="engine-memory">Memory Budget</label>
+                <select id="engine-memory" class="select-input">
+                  <option value="512" ${engineSettings.memoryBudgetMB === 512 ? 'selected' : ''}>512 MB · Conservative (Mobile / Low RAM)</option>
+                  <option value="1024" ${engineSettings.memoryBudgetMB === 1024 ? 'selected' : ''}>1024 MB · Balanced (Recommended)</option>
+                  <option value="2048" ${engineSettings.memoryBudgetMB === 2048 ? 'selected' : ''}>2048 MB · High Throughput (Desktop)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="inspector-cta">
+            <button type="button" id="inspector-convert-btn" class="btn btn-primary" disabled>
+              Add Images to Convert
+            </button>
+            <button type="button" id="inspector-zip-btn" class="btn btn-dark" disabled>
+              Download All (.zip)
+            </button>
+          </div>
+        </aside>
+      </main>
+
+      <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+    </div>
+  `;
+
+  bindEvents();
+  syncInspectorUI();
+  updateRuntimeChips();
+  updateWorkspaceVisibility();
+}
+
+// ---- Reactive In-Place Updaters (Preserve Focus & Smooth Progress Transitions) ----
+
+function updateRuntimeChips(): void {
+  const dot = document.getElementById('runtime-status-dot');
+  const statusText = document.getElementById('runtime-status-text');
+  const workersVal = document.getElementById('runtime-workers-val');
+  const storageVal = document.getElementById('runtime-storage-val');
+  const installBtn = document.getElementById('install-pwa-btn');
+
+  if (dot && statusText) {
+    if (!isOnline) {
+      dot.classList.add('offline');
+      statusText.textContent = offlineReady ? 'Offline · Ready' : 'Offline';
+    } else {
+      dot.classList.remove('offline');
+      statusText.textContent = offlineReady ? 'Offline-Ready' : 'Online';
+    }
+  }
+
+  if (workersVal) {
+    workersVal.textContent =
+      telemetry.activeWorkers > 0
+        ? `${telemetry.activeWorkers}/${telemetry.maxWorkers} active`
+        : `${telemetry.maxWorkers} cores`;
+  }
+
+  if (storageVal) {
+    storageVal.textContent = opfsReady ? 'OPFS Staging' : 'Memory Staging';
+  }
+
+  if (installBtn) {
+    setVisible(installBtn, deferredInstallPrompt !== null);
+  }
+}
+
+function syncInspectorUI(): void {
+  const spec = FORMAT_SPECS[options.format];
+
+  // Format buttons
+  document.querySelectorAll<HTMLButtonElement>('.format-btn[data-format]').forEach((btn) => {
+    const isActive = btn.dataset.format === options.format;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', String(isActive));
+  });
+
+  const extHint = document.getElementById('inspector-ext-hint');
+  if (extHint) extHint.textContent = `.${spec.ext}`;
+
+  const engineLabel = document.getElementById('format-engine-label');
+  if (engineLabel) engineLabel.textContent = spec.engineLabel;
+
+  const hintLabel = document.getElementById('format-hint-label');
+  if (hintLabel) hintLabel.textContent = spec.hint;
+
+  // Quality & Compression section
+  const qualityRow = document.getElementById('quality-row');
+  const qualityInput = document.getElementById('opt-quality') as HTMLInputElement | null;
+  const qualityVal = document.getElementById('opt-quality-val');
+  const showQuality = spec.supportsQuality;
+  setVisible(qualityRow, showQuality);
+  if (qualityInput && qualityVal) {
+    const losslessLock = spec.supportsLossless && options.lossless;
+    qualityInput.disabled = losslessLock;
+    qualityVal.textContent = losslessLock ? 'Lossless' : `${options.quality}%`;
+  }
+
+  const effortRow = document.getElementById('effort-row');
+  const effortVal = document.getElementById('opt-effort-val');
+  const showEffort =
+    options.format === 'webp' ||
+    options.format === 'avif' ||
+    options.format === 'jxl' ||
+    (options.format === 'png' && options.optimizePng);
+  setVisible(effortRow, showEffort);
+  if (effortVal) {
+    effortVal.textContent =
+      options.format === 'png'
+        ? `OxiPNG L${Math.min(3, Math.max(1, Math.round(options.effort / 3)))}`
+        : effortLabel(options.effort);
+  }
+
+  const losslessRow = document.getElementById('lossless-row');
+  setVisible(
+    losslessRow,
+    options.format === 'webp' || options.format === 'avif' || options.format === 'jxl',
+  );
+
+  setVisible(document.getElementById('mozjpeg-row'), options.format === 'jpeg');
+  setVisible(document.getElementById('oxipng-row'), options.format === 'png');
+  setVisible(document.getElementById('ico-sizes-row'), options.format === 'ico');
+
+  const icoCount = document.getElementById('opt-ico-count');
+  if (icoCount) {
+    icoCount.textContent = `${options.icoSizes.length} ${options.icoSizes.length === 1 ? 'size' : 'sizes'}`;
+  }
+
+  const fixedNote = document.getElementById('fixed-codec-note');
+  const noteText = getFormatCaptionNote(options.format);
+  if (fixedNote) {
+    fixedNote.textContent = noteText;
+    setVisible(fixedNote, noteText.length > 0);
+  }
+
+  // Resize section
+  document.querySelectorAll<HTMLButtonElement>('#resize-mode-group button').forEach((btn) => {
+    const active = btn.dataset.resize === options.resizeMode;
+    btn.classList.toggle('active', active);
+  });
+
+  const resizeHint = document.getElementById('resize-hint');
+  if (resizeHint) {
+    if (options.resizeMode === 'original') resizeHint.textContent = 'Keep original';
+    else if (options.resizeMode === 'fit')
+      resizeHint.textContent = `Max ${options.maxWidth}×${options.maxHeight}`;
+    else if (options.resizeMode === 'exact')
+      resizeHint.textContent = `${options.maxWidth}×${options.maxHeight} ${options.fitStrategy}`;
+    else resizeHint.textContent = `${options.scalePercent}% scale`;
+  }
+
+  setVisible(
+    document.getElementById('resize-dims-row'),
+    options.resizeMode === 'fit' || options.resizeMode === 'exact',
+  );
+  setVisible(document.getElementById('resize-fit-row'), options.resizeMode === 'exact');
+  setVisible(document.getElementById('resize-percent-row'), options.resizeMode === 'percent');
+
+  const wLabel = document.getElementById('opt-max-width-label');
+  const hLabel = document.getElementById('opt-max-height-label');
+  if (wLabel && hLabel) {
+    wLabel.textContent = options.resizeMode === 'exact' ? 'Width (px)' : 'Max Width (px)';
+    hLabel.textContent = options.resizeMode === 'exact' ? 'Height (px)' : 'Max Height (px)';
+  }
+
+  const scaleVal = document.getElementById('opt-scale-percent-val');
+  if (scaleVal) scaleVal.textContent = `${options.scalePercent}%`;
+
+  // Matte color for opaque formats (JPEG, BMP)
+  setVisible(document.getElementById('matte-color-row'), !spec.supportsAlpha);
+  const matteHex = document.getElementById('opt-matte-hex');
+  if (matteHex) matteHex.textContent = options.matteColor.toUpperCase();
+
+  // Privacy & Engine
+  const stripDesc = document.getElementById('strip-metadata-desc');
+  if (stripDesc) {
+    stripDesc.textContent = options.stripMetadata
+      ? 'Removes GPS location, camera model & software tags'
+      : 'Preserves EXIF metadata on JPEG → JPEG conversions (pixels auto-rotated)';
+  }
+
+  const workersVal = document.getElementById('engine-workers-val');
+  if (workersVal) {
+    workersVal.textContent = `${engineSettings.maxWorkers} / ${HARDWARE_CORES} ${HARDWARE_CORES === 1 ? 'core' : 'cores'}`;
+  }
+
+  // Queue header summary
+  const targetSummary = document.getElementById('queue-target-summary');
+  if (targetSummary) {
+    const qPart = spec.supportsQuality
+      ? options.lossless
+        ? ' · Lossless'
+        : ` · Q${options.quality}`
+      : '';
+    targetSummary.textContent = `Target: ${spec.label}${qPart}`;
+  }
+
+  updateBatchAndCtaState();
+}
+
+function updateWorkspaceVisibility(): void {
+  const hasFiles = items.length > 0;
+  const dropzone = document.getElementById('dropzone');
+  const heading = document.getElementById('dropzone-heading');
+  const subtext = document.getElementById('dropzone-subtext');
+  const formatsLine = document.getElementById('dropzone-formats');
+
+  if (dropzone) {
+    dropzone.classList.toggle('compact', hasFiles);
+  }
+  if (heading) {
+    heading.textContent = hasFiles
+      ? 'Add more images or drop a folder'
+      : 'Drop images or folders to convert locally';
+  }
+  if (subtext) {
+    subtext.innerHTML = hasFiles
+      ? 'Drop files, paste (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>), or run a 6K stress sample.'
+      : 'Paste from clipboard (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>) or pick files — big-file safe with adaptive RAM budgeting.';
+  }
+  setVisible(formatsLine, !hasFiles);
+
+  setVisible(document.getElementById('telemetry-bar'), hasFiles);
+  setVisible(document.getElementById('queue-panel'), hasFiles);
+
+  updateTelemetryBar();
+  updateBatchAndCtaState();
+}
+
+function updateTelemetryBar(): void {
+  const countEl = document.getElementById('tel-queue-count');
+  const bytesEl = document.getElementById('tel-bytes');
+  const savingsWrap = document.getElementById('tel-savings-wrap');
+  const savingsEl = document.getElementById('tel-savings');
+  const ramLabel = document.getElementById('tel-ram-label');
+  const ramVal = document.getElementById('tel-ram-value');
+  const ramFill = document.getElementById('tel-ram-fill');
+  const countBadge = document.getElementById('queue-count-badge');
+
+  const totalCount = items.length;
+  const doneItems = items.filter((i) => i.status === 'done' && i.outputSize !== undefined);
+  const doneCount = doneItems.length;
+
+  if (countBadge) countBadge.textContent = String(totalCount);
+
+  if (countEl) {
+    countEl.textContent =
+      doneCount > 0 ? `${doneCount} / ${totalCount} done` : `${totalCount} ${totalCount === 1 ? 'file' : 'files'}`;
+  }
+
+  const totalInputBytes = items.reduce((sum, i) => sum + i.size, 0);
+  const doneInputBytes = doneItems.reduce((sum, i) => sum + i.size, 0);
+  const doneOutputBytes = doneItems.reduce((sum, i) => sum + (i.outputSize ?? 0), 0);
+
+  if (bytesEl) {
+    bytesEl.textContent =
+      doneCount > 0
+        ? `${formatBytes(totalInputBytes)} → ${formatBytes(doneOutputBytes)}`
+        : formatBytes(totalInputBytes);
+  }
+
+  if (savingsWrap && savingsEl) {
+    if (doneCount > 0 && doneInputBytes > 0) {
+      setVisible(savingsWrap, true);
+      const pct = ((doneInputBytes - doneOutputBytes) / doneInputBytes) * 100;
+      const diffBytes = doneInputBytes - doneOutputBytes;
+      if (pct >= 0) {
+        savingsEl.className = 'telemetry-value mono savings';
+        savingsEl.textContent = `-${pct.toFixed(1)}% (${formatBytes(diffBytes)})`;
+      } else {
+        savingsEl.className = 'telemetry-value mono';
+        savingsEl.textContent = `+${Math.abs(pct).toFixed(1)}%`;
+      }
+    } else {
+      setVisible(savingsWrap, false);
+    }
+  }
+
+  if (ramLabel && ramVal && ramFill) {
+    const pct = Math.min(100, Math.round((telemetry.activeMemoryMB / telemetry.budgetMemoryMB) * 100));
+    ramLabel.textContent = telemetry.throttledForMemory
+      ? `RAM Throttled · ${telemetry.activeWorkers}/${telemetry.maxWorkers} W`
+      : `RAM Budget · ${telemetry.activeWorkers}/${telemetry.maxWorkers} W`;
+    ramVal.textContent = `${telemetry.activeMemoryMB} / ${telemetry.budgetMemoryMB} MB`;
+    ramFill.style.width = `${pct}%`;
+    ramFill.classList.toggle('throttled', telemetry.throttledForMemory || pct >= 85);
+  }
+}
+
+function updateBatchAndCtaState(): void {
+  const total = items.length;
+  const processingCount = items.filter((i) => i.status === 'processing').length;
+  const pendingCount = items.filter((i) => i.status === 'queued' || i.status === 'error').length;
+  const doneCount = items.filter((i) => i.status === 'done' && i.storageKey).length;
+
+  const batchConvertBtn = document.getElementById('batch-convert-btn') as HTMLButtonElement | null;
+  const batchZipBtn = document.getElementById('batch-zip-btn') as HTMLButtonElement | null;
+  const batchClearBtn = document.getElementById('batch-clear-btn') as HTMLButtonElement | null;
+  const inspectorConvertBtn = document.getElementById('inspector-convert-btn') as HTMLButtonElement | null;
+  const inspectorZipBtn = document.getElementById('inspector-zip-btn') as HTMLButtonElement | null;
+
+  const isBusy = processingCount > 0;
+
+  if (batchConvertBtn) {
+    batchConvertBtn.disabled = total === 0 || isBusy;
+    if (isBusy) {
+      batchConvertBtn.textContent = `Converting (${processingCount})…`;
+    } else if (pendingCount === 0 && doneCount > 0) {
+      batchConvertBtn.textContent = 'Re-convert All';
+    } else {
+      batchConvertBtn.textContent = 'Convert All';
+    }
+  }
+
+  if (inspectorConvertBtn) {
+    inspectorConvertBtn.disabled = total === 0 || isBusy;
+    if (total === 0) {
+      inspectorConvertBtn.textContent = 'Add Images to Convert';
+    } else if (isBusy) {
+      inspectorConvertBtn.textContent = `Converting (${processingCount} active)…`;
+    } else if (pendingCount > 0) {
+      inspectorConvertBtn.textContent = `Convert ${pendingCount} ${pendingCount === 1 ? 'File' : 'Files'} to ${FORMAT_SPECS[options.format].label}`;
+    } else if (settingsDirtySinceRun) {
+      inspectorConvertBtn.textContent = `Re-convert with New Settings (${FORMAT_SPECS[options.format].label})`;
+    } else {
+      inspectorConvertBtn.textContent = `Re-convert ${total} ${total === 1 ? 'File' : 'Files'}`;
+    }
+  }
+
+  const zipDisabled = doneCount === 0 || isZipping;
+  if (batchZipBtn) {
+    batchZipBtn.disabled = zipDisabled;
+    batchZipBtn.textContent = isZipping ? zipProgressLabel : 'Download ZIP';
+  }
+  if (inspectorZipBtn) {
+    inspectorZipBtn.disabled = zipDisabled;
+    inspectorZipBtn.textContent = isZipping
+      ? zipProgressLabel
+      : doneCount > 0
+        ? `Download All (.zip · ${doneCount})`
+        : 'Download All (.zip)';
+  }
+
+  if (batchClearBtn) {
+    batchClearBtn.disabled = total === 0;
+  }
+
+  const sampleHdBtn = document.getElementById('sample-hd-btn') as HTMLButtonElement | null;
+  const sample6kBtn = document.getElementById('sample-6k-btn') as HTMLButtonElement | null;
+  if (sampleHdBtn) {
+    sampleHdBtn.disabled = generatingSample !== null;
+    sampleHdBtn.textContent =
+      generatingSample === 'studio' ? 'Generating HD…' : 'Try HD Studio Sample';
+  }
+  if (sample6kBtn) {
+    sample6kBtn.disabled = generatingSample !== null;
+    sample6kBtn.textContent =
+      generatingSample === 'big-6k' ? 'Generating 6K (22 MP)…' : '6K Big-File Test (22 MP)';
+  }
+}
+
+// ---- Queue Row Rendering & Granular Patching ----
+
+function buildExifBadgeHtml(item: FileItem): string {
+  if (item.exif.hasExif) {
+    const details = [
+      item.exif.make,
+      item.exif.model,
+      item.exif.dateTime,
+      item.exif.exifBytes ? formatBytes(item.exif.exifBytes) : undefined,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const titleAttr = details ? ` title="${escapeHtml(details)}"` : '';
+    const label = item.exif.hasGps ? 'EXIF · GPS' : 'EXIF';
+    return `<span class="badge badge-exif"${titleAttr}>${label}</span>`;
+  }
+  return '<span class="badge">Clean</span>';
+}
+
+function buildMetaHtml(item: FileItem): string {
+  const parts: string[] = [];
+
+  if (item.width && item.height) {
+    const mp = (item.width * item.height) / 1_000_000;
+    const mpText = mp >= 0.1 ? ` (${mp.toFixed(1)} MP)` : '';
+    if (
+      item.status === 'done' &&
+      item.outputWidth &&
+      item.outputHeight &&
+      (item.outputWidth !== item.width || item.outputHeight !== item.height)
+    ) {
+      parts.push(
+        `<span class="mono">${item.width}×${item.height} → ${item.outputWidth}×${item.outputHeight}</span>`,
+      );
+    } else {
+      parts.push(`<span class="mono">${item.width}×${item.height}${mpText}</span>`);
+    }
+  }
+
+  if (item.status === 'done' && item.outputSize !== undefined) {
+    parts.push(
+      `<span class="mono">${formatBytes(item.size)} → <strong>${formatBytes(item.outputSize)}</strong></span>`,
+    );
+  } else {
+    parts.push(`<span class="mono">${formatBytes(item.size)}</span>`);
+  }
+
+  if (item.status === 'done') {
+    if (item.durationMs !== undefined) {
+      parts.push(`<span class="mono">${Math.round(item.durationMs)} ms</span>`);
+    }
+    if (item.codecUsed) {
+      parts.push(`<span>${escapeHtml(item.codecUsed)}</span>`);
+    }
+    if (item.exif.hasExif && item.metadataStripped !== undefined) {
+      parts.push(
+        `<span>${item.metadataStripped ? 'EXIF stripped' : 'EXIF preserved'}</span>`,
+      );
+    }
+  } else if (item.status === 'queued') {
+    const estMb = workerPool.estimateWorkingMemoryMB(item);
+    parts.push(`<span>Queued · ~${estMb} MB RAM</span>`);
+  }
+
+  return parts.join('<span class="sep" aria-hidden="true">·</span>');
+}
+
+function buildSavingsBadgeHtml(item: FileItem): string {
+  if (item.status !== 'done' || item.outputSize === undefined || item.size <= 0) return '';
+  const pct = ((item.size - item.outputSize) / item.size) * 100;
+  if (pct >= 0.5) {
+    return `<span class="badge badge-savings mono">-${Math.round(pct)}%</span>`;
+  }
+  if (pct <= -0.5) {
+    return `<span class="badge mono">+${Math.round(Math.abs(pct))}%</span>`;
+  }
+  return '<span class="badge mono">0%</span>';
+}
+
+function buildRowInnerHtml(item: FileItem): string {
+  const thumbHtml = item.thumbUrl
+    ? `<img src="${item.thumbUrl}" alt="${escapeHtml(item.name)}" loading="lazy" />`
+    : `<span class="mono">${escapeHtml(formatCode(item.detectedFormat))}</span>`;
+
+  const statusExtras =
+    item.status === 'processing'
+      ? `
+        <div class="item-progress-wrap">
+          <div class="item-progress-track">
+            <div class="item-progress-fill" style="width: ${Math.max(2, Math.min(100, item.progress))}%;"></div>
+          </div>
+          <span class="item-stage mono">${escapeHtml(item.stage)} · ${Math.round(item.progress)}%</span>
+        </div>
+      `
+      : item.status === 'error'
+        ? `<div class="item-error-msg">${escapeHtml(item.error || 'Conversion failed.')}</div>`
+        : '';
+
+  const isProcessing = item.status === 'processing';
+  const isDone = item.status === 'done' && Boolean(item.storageKey);
+
+  return `
+    <div class="item-thumb">${thumbHtml}</div>
+    <div class="item-body">
+      <div class="item-top">
+        <span class="item-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+        <span class="badge mono">${escapeHtml(formatCode(item.detectedFormat))}</span>
+        ${item.isBigFile ? '<span class="badge badge-big">Big File</span>' : ''}
+        ${buildExifBadgeHtml(item)}
+        ${buildSavingsBadgeHtml(item)}
+        ${item.status === 'error' ? '<span class="badge badge-error">Error</span>' : ''}
+      </div>
+      <div class="item-meta">${buildMetaHtml(item)}</div>
+      ${statusExtras}
+    </div>
+    <div class="item-actions">
+      ${
+        isDone
+          ? `<button type="button" class="btn btn-ghost btn-sm" data-action="compare">Compare</button>
+             <button type="button" class="btn btn-dark btn-sm" data-action="download">Download</button>`
+          : ''
+      }
+      <button type="button" class="btn btn-ghost btn-sm" data-action="rerun" ${isProcessing ? 'disabled' : ''}>
+        Re-run
+      </button>
+      <button type="button" class="btn btn-danger-ghost btn-sm" data-action="remove" aria-label="Remove ${escapeHtml(item.name)}">
+        Remove
+      </button>
+    </div>
+  `;
+}
+
+function appendQueueRow(item: FileItem): void {
+  const list = document.getElementById('queue-list');
+  if (!list) return;
+  const li = document.createElement('li');
+  li.className = 'queue-item';
+  li.dataset.id = item.id;
+  li.innerHTML = buildRowInnerHtml(item);
+  list.appendChild(li);
+}
+
+function updateQueueRow(item: FileItem): void {
+  const li = document.querySelector<HTMLLIElement>(`#queue-list li[data-id="${item.id}"]`);
+  if (!li) return;
+  li.innerHTML = buildRowInnerHtml(item);
+}
+
+function patchQueueRowProgress(item: FileItem): void {
+  const li = document.querySelector<HTMLLIElement>(`#queue-list li[data-id="${item.id}"]`);
+  if (!li) return;
+  const fill = li.querySelector<HTMLElement>('.item-progress-fill');
+  const stageEl = li.querySelector<HTMLElement>('.item-stage');
+  if (fill && stageEl) {
+    fill.style.width = `${Math.max(2, Math.min(100, item.progress))}%`;
+    stageEl.textContent = `${item.stage} · ${Math.round(item.progress)}%`;
+  } else {
+    li.innerHTML = buildRowInnerHtml(item);
+  }
+}
+
+function patchQueueRowThumb(item: FileItem): void {
+  if (!item.thumbUrl) return;
+  const li = document.querySelector<HTMLLIElement>(`#queue-list li[data-id="${item.id}"]`);
+  const thumbBox = li?.querySelector<HTMLElement>('.item-thumb');
+  if (!thumbBox) return;
+  const img = document.createElement('img');
+  img.src = item.thumbUrl;
+  img.alt = item.name;
+  img.loading = 'lazy';
+  thumbBox.replaceChildren(img);
+}
+
+// ---- Core Workflows ----
+
+async function addFiles(rawFiles: File[]): Promise<void> {
+  if (rawFiles.length === 0) return;
+
+  let addedCount = 0;
+  let skippedCount = 0;
+
+  for (const file of rawFiles) {
+    if (file.size === 0 || file.name.startsWith('.')) {
+      skippedCount++;
+      continue;
+    }
+
+    const [header, exif] = await Promise.all([
+      inspectImageHeader(file),
+      inspectExifMetadata(file),
+    ]);
+
+    if (header.format === 'unknown' && !file.type.startsWith('image/')) {
+      skippedCount++;
+      continue;
+    }
+
+    const megapixels =
+      header.width && header.height ? header.width * header.height : 0;
+    const isBigFile = file.size > 20 * 1024 * 1024 || megapixels > 20_000_000;
+
+    const item: FileItem = {
+      id: generateId(),
+      file,
+      name: file.name || `pasted-image.${header.format === 'unknown' ? 'png' : header.format}`,
+      size: file.size,
+      detectedFormat: header.format,
+      width: header.width,
+      height: header.height,
+      exif,
+      status: 'queued',
+      stage: 'Queued',
+      progress: 0,
+      isBigFile,
+    };
+
+    items.push(item);
+    appendQueueRow(item);
+    addedCount++;
+
+    // Generate memory-safe thumbnail asynchronously
+    void createSafeThumbnail(file, header.format).then((url) => {
+      if (!url) return;
+      const stillPresent = items.find((x) => x.id === item.id);
+      if (!stillPresent) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      if (stillPresent.thumbUrl) {
+        URL.revokeObjectURL(stillPresent.thumbUrl);
+      }
+      stillPresent.thumbUrl = url;
+      patchQueueRowThumb(stillPresent);
+    });
+  }
+
+  updateWorkspaceVisibility();
+
+  if (addedCount > 0 && skippedCount > 0) {
+    showToast(`Added ${addedCount} image${addedCount === 1 ? '' : 's'} (skipped ${skippedCount} non-image files).`);
+  } else if (addedCount === 0 && skippedCount > 0) {
+    showToast('No supported image files found in selection.');
+  }
+}
+
+async function convertSingleItem(item: FileItem, runOptions: ConversionOptions): Promise<void> {
+  if (!items.some((x) => x.id === item.id)) return;
+
+  item.status = 'processing';
+  item.stage = 'Waiting for worker slot';
+  item.progress = 3;
+  item.error = undefined;
+  updateQueueRow(item);
+  updateTelemetryBar();
+  updateBatchAndCtaState();
+
+  try {
+    const result = await workerPool.enqueue(item, runOptions, (stage, progress) => {
+      if (!items.some((x) => x.id === item.id)) return;
+      item.stage = stage;
+      item.progress = progress;
+      patchQueueRowProgress(item);
+    });
+
+    if (!items.some((x) => x.id === item.id)) return;
+
+    const outputName = `${stripExtension(item.name)}.${result.outputExt}`;
+    const newStorageKey = `${item.id}.${result.outputExt}`;
+    if (item.storageKey && item.storageKey !== newStorageKey) {
+      await outputStorage.remove(item.storageKey);
+    }
+
+    const byteLength = result.outputBuffer.byteLength;
+    await outputStorage.save(newStorageKey, result.outputBuffer, result.outputMime);
+
+    if (!items.some((x) => x.id === item.id)) {
+      await outputStorage.remove(newStorageKey);
+      return;
+    }
+
+    item.status = 'done';
+    item.stage = 'Done';
+    item.progress = 100;
+    item.outputName = outputName;
+    item.outputMime = result.outputMime;
+    item.outputSize = byteLength;
+    item.outputWidth = result.width;
+    item.outputHeight = result.height;
+    item.width = item.width ?? result.sourceWidth;
+    item.height = item.height ?? result.sourceHeight;
+    item.durationMs = result.durationMs;
+    item.codecUsed = result.codecUsed;
+    item.storageKey = newStorageKey;
+    item.metadataStripped = result.metadataStripped;
+    item.isBigFile =
+      item.isBigFile || result.sourceWidth * result.sourceHeight > 20_000_000;
+
+    updateQueueRow(item);
+    updateTelemetryBar();
+    updateBatchAndCtaState();
+
+    // Generate thumbnail from converted output if original wasn't natively previewable (HEIC/TIFF/JXL/60MB+)
+    if (!item.thumbUrl) {
+      const outBlob = await outputStorage.readBlob(newStorageKey, result.outputMime);
+      if (outBlob) {
+        const thumb = await createThumbnailFromBlob(outBlob);
+        if (thumb) {
+          if (items.some((x) => x.id === item.id)) {
+            item.thumbUrl = thumb;
+            patchQueueRowThumb(item);
+          } else {
+            URL.revokeObjectURL(thumb);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (!items.some((x) => x.id === item.id)) return;
+    item.status = 'error';
+    item.stage = 'Failed';
+    item.progress = 0;
+    item.error = err instanceof Error ? err.message : String(err);
+    updateQueueRow(item);
+    updateTelemetryBar();
+    updateBatchAndCtaState();
+  }
+}
+
+async function convertBatch(): Promise<void> {
+  if (items.length === 0) return;
+
+  const pending = items.filter((i) => i.status === 'queued' || i.status === 'error');
+  const targets =
+    pending.length > 0
+      ? pending
+      : items.filter((i) => i.status !== 'processing');
+
+  if (targets.length === 0) return;
+
+  settingsDirtySinceRun = false;
+  const runOptions: ConversionOptions = {
+    ...options,
+    icoSizes: [...options.icoSizes],
+  };
+
+  await Promise.all(targets.map((item) => convertSingleItem(item, runOptions)));
+
+  const doneCount = targets.filter((t) => t.status === 'done').length;
+  const errCount = targets.filter((t) => t.status === 'error').length;
+  if (doneCount > 0 && errCount === 0) {
+    showToast(
+      `Converted ${doneCount} ${doneCount === 1 ? 'file' : 'files'} to ${FORMAT_SPECS[runOptions.format].label}.`,
+    );
+  } else if (errCount > 0) {
+    showToast(`Finished batch: ${doneCount} converted, ${errCount} failed.`);
+  }
+}
+
+async function handleDownloadItem(item: FileItem): Promise<void> {
+  if (!item.storageKey || !item.outputName) return;
+  const blob = await outputStorage.readBlob(item.storageKey, item.outputMime ?? '');
+  if (!blob) {
+    showToast('Converted file could not be read from staging storage.');
+    return;
+  }
+  triggerDownload(blob, item.outputName);
+}
+
+async function handleCompareItem(item: FileItem): Promise<void> {
+  if (!item.storageKey) return;
+  const blob = await outputStorage.readBlob(item.storageKey, item.outputMime ?? '');
+  if (!blob) {
+    showToast('Converted file could not be loaded for comparison.');
+    return;
+  }
+  openCompareModal(item, blob);
+}
+
+function handleRemoveItem(id: string): void {
+  const idx = items.findIndex((i) => i.id === id);
+  if (idx === -1) return;
+  const [removed] = items.splice(idx, 1);
+
+  workerPool.cancelQueued(id);
+  if (removed.thumbUrl) {
+    URL.revokeObjectURL(removed.thumbUrl);
+  }
+  if (removed.storageKey) {
+    void outputStorage.remove(removed.storageKey);
+  }
+
+  const li = document.querySelector(`#queue-list li[data-id="${id}"]`);
+  li?.remove();
+  updateWorkspaceVisibility();
+}
+
+function handleClearAll(): void {
+  workerPool.cancelQueued();
+  for (const item of items) {
+    if (item.thumbUrl) {
+      URL.revokeObjectURL(item.thumbUrl);
+    }
+  }
+  items = [];
+  settingsDirtySinceRun = false;
+  void outputStorage.clearAll();
+
+  const list = document.getElementById('queue-list');
+  if (list) list.replaceChildren();
+  updateWorkspaceVisibility();
+  showToast('Queue cleared and staged outputs freed.');
+}
+
+async function handleDownloadZip(): Promise<void> {
+  if (isZipping) return;
+  const readyCount = items.filter((i) => i.status === 'done' && i.storageKey).length;
+  if (readyCount === 0) return;
+
+  isZipping = true;
+  zipProgressLabel = `Zipping 0/${readyCount}…`;
+  updateBatchAndCtaState();
+
+  try {
+    const zipBlob = await createStreamingZip(items, (completed, total) => {
+      zipProgressLabel = `Zipping ${completed}/${total}…`;
+      updateBatchAndCtaState();
+    });
+    const stamp = new Date().toISOString().slice(0, 10);
+    triggerDownload(zipBlob, `pixelforge-batch-${stamp}.zip`);
+    showToast(`Exported ZIP (${formatBytes(zipBlob.size)}) with ${readyCount} files.`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'ZIP export failed.');
+  } finally {
+    isZipping = false;
+    zipProgressLabel = '';
+    updateBatchAndCtaState();
+  }
+}
+
+async function handleGenerateSample(preset: 'studio' | 'big-6k'): Promise<void> {
+  if (generatingSample !== null) return;
+  generatingSample = preset;
+  updateBatchAndCtaState();
+
+  try {
+    const file = await generateSampleImage(preset);
+    await addFiles([file]);
+    showToast(
+      preset === 'big-6k'
+        ? `Generated 6K stress sample (${formatBytes(file.size)}) locally.`
+        : `Generated HD studio calibration sample (${formatBytes(file.size)}).`,
+    );
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to generate sample image.');
+  } finally {
+    generatingSample = null;
+    updateBatchAndCtaState();
+  }
+}
+
+function markSettingsChanged(): void {
+  if (items.some((i) => i.status === 'done')) {
+    settingsDirtySinceRun = true;
+  }
+  syncInspectorUI();
+}
+
+// ---- Event Binding ----
+
+function bindEvents(): void {
+  const dropzone = document.getElementById('dropzone');
+  const fileInput = document.getElementById('file-input') as HTMLInputElement | null;
+  const folderInput = document.getElementById('folder-input') as HTMLInputElement | null;
+
+  document.getElementById('pick-files-btn')?.addEventListener('click', () => {
+    fileInput?.click();
+  });
+
+  document.getElementById('pick-folder-btn')?.addEventListener('click', () => {
+    folderInput?.click();
+  });
+
+  fileInput?.addEventListener('change', () => {
+    if (fileInput.files && fileInput.files.length > 0) {
+      void addFiles(Array.from(fileInput.files));
+      fileInput.value = '';
+    }
+  });
+
+  folderInput?.addEventListener('change', () => {
+    if (folderInput.files && folderInput.files.length > 0) {
+      void addFiles(Array.from(folderInput.files));
+      folderInput.value = '';
+    }
+  });
+
+  document.getElementById('sample-hd-btn')?.addEventListener('click', () => {
+    void handleGenerateSample('studio');
+  });
+
+  document.getElementById('sample-6k-btn')?.addEventListener('click', () => {
+    void handleGenerateSample('big-6k');
+  });
+
+  // Drag-and-drop on dropzone + prevent accidental browser file navigation on window
+  let dragDepth = 0;
+  dropzone?.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragDepth++;
+    dropzone.classList.add('drag-active');
+  });
+  dropzone?.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  });
+  dropzone?.addEventListener('dragleave', (e) => {
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      dropzone.classList.remove('drag-active');
+    }
+  });
+  dropzone?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    dropzone.classList.remove('drag-active');
+    if (!e.dataTransfer) return;
+    void extractDroppedFiles(e.dataTransfer).then((dropped) => addFiles(dropped));
+  });
+
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+  });
+  window.addEventListener('drop', (e) => {
+    if (dropzone && e.target instanceof Node && dropzone.contains(e.target)) return;
+    e.preventDefault();
+    if (!e.dataTransfer) return;
+    void extractDroppedFiles(e.dataTransfer).then((dropped) => addFiles(dropped));
+  });
+
+  // Global clipboard paste (Ctrl+V / Cmd+V)
+  window.addEventListener('paste', (e) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const pastedFiles: File[] = [];
+    for (const item of Array.from(dt.items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length === 0 && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) {
+        if (f.type.startsWith('image/')) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void addFiles(pastedFiles).then(() => {
+        showToast(
+          `Pasted ${pastedFiles.length} image${pastedFiles.length === 1 ? '' : 's'} from clipboard.`,
+        );
+      });
+    }
+  });
+
+  // Batch & Inspector action buttons
+  document.getElementById('batch-convert-btn')?.addEventListener('click', () => {
+    void convertBatch();
+  });
+  document.getElementById('inspector-convert-btn')?.addEventListener('click', () => {
+    void convertBatch();
+  });
+  document.getElementById('batch-zip-btn')?.addEventListener('click', () => {
+    void handleDownloadZip();
+  });
+  document.getElementById('inspector-zip-btn')?.addEventListener('click', () => {
+    void handleDownloadZip();
+  });
+  document.getElementById('batch-clear-btn')?.addEventListener('click', () => {
+    handleClearAll();
+  });
+
+  // Delegated queue row actions
+  document.getElementById('queue-list')?.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-action]');
+    if (!btn) return;
+    const li = btn.closest<HTMLLIElement>('li.queue-item');
+    const id = li?.dataset.id;
+    if (!id) return;
+    const item = items.find((i) => i.id === id);
+    if (!item) return;
+
+    const action = btn.dataset.action;
+    if (action === 'download') {
+      void handleDownloadItem(item);
+    } else if (action === 'compare') {
+      void handleCompareItem(item);
+    } else if (action === 'rerun') {
+      const runOptions: ConversionOptions = {
+        ...options,
+        icoSizes: [...options.icoSizes],
+      };
+      void convertSingleItem(item, runOptions);
+    } else if (action === 'remove') {
+      handleRemoveItem(id);
+    }
+  });
+
+  // Format selector buttons
+  document.querySelectorAll<HTMLButtonElement>('.format-btn[data-format]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.format as OutputFormat | undefined;
+      if (!next || next === options.format) return;
+      options.format = next;
+      markSettingsChanged();
+    });
+  });
+
+  // Quality slider
+  document.getElementById('opt-quality')?.addEventListener('input', (e) => {
+    options.quality = Number((e.target as HTMLInputElement).value);
+    markSettingsChanged();
+  });
+
+  // Effort slider
+  document.getElementById('opt-effort')?.addEventListener('input', (e) => {
+    options.effort = Number((e.target as HTMLInputElement).value);
+    markSettingsChanged();
+  });
+
+  // Lossless toggle
+  document.getElementById('opt-lossless')?.addEventListener('change', (e) => {
+    options.lossless = (e.target as HTMLInputElement).checked;
+    markSettingsChanged();
+  });
+
+  // MozJPEG toggle
+  document.getElementById('opt-mozjpeg')?.addEventListener('change', (e) => {
+    options.useMozJpeg = (e.target as HTMLInputElement).checked;
+    markSettingsChanged();
+  });
+
+  // OxiPNG toggle
+  document.getElementById('opt-oxipng')?.addEventListener('change', (e) => {
+    options.optimizePng = (e.target as HTMLInputElement).checked;
+    markSettingsChanged();
+  });
+
+  // ICO size checkboxes
+  document.getElementById('ico-size-grid')?.addEventListener('change', (e) => {
+    const input = e.target as HTMLInputElement;
+    if (input.type !== 'checkbox') return;
+    const checked = Array.from(
+      document.querySelectorAll<HTMLInputElement>('#ico-size-grid input[type="checkbox"]:checked'),
+    ).map((el) => Number(el.value));
+
+    if (checked.length === 0) {
+      input.checked = true;
+      showToast('Select at least one ICO resolution.');
+      return;
+    }
+    options.icoSizes = checked;
+    markSettingsChanged();
+  });
+
+  // Resize segmented buttons
+  document.querySelectorAll<HTMLButtonElement>('#resize-mode-group button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.resize as ResizeMode | undefined;
+      if (!mode || mode === options.resizeMode) return;
+      options.resizeMode = mode;
+      markSettingsChanged();
+    });
+  });
+
+  // Max width / height inputs
+  document.getElementById('opt-max-width')?.addEventListener('input', (e) => {
+    const val = parseInt((e.target as HTMLInputElement).value, 10);
+    if (!Number.isNaN(val) && val > 0) {
+      options.maxWidth = Math.min(16384, val);
+      markSettingsChanged();
+    }
+  });
+  document.getElementById('opt-max-height')?.addEventListener('input', (e) => {
+    const val = parseInt((e.target as HTMLInputElement).value, 10);
+    if (!Number.isNaN(val) && val > 0) {
+      options.maxHeight = Math.min(16384, val);
+      markSettingsChanged();
+    }
+  });
+
+  // Fit strategy
+  document.getElementById('opt-fit-strategy')?.addEventListener('change', (e) => {
+    options.fitStrategy = (e.target as HTMLSelectElement).value as FitStrategy;
+    markSettingsChanged();
+  });
+
+  // Scale % slider
+  document.getElementById('opt-scale-percent')?.addEventListener('input', (e) => {
+    options.scalePercent = Number((e.target as HTMLInputElement).value);
+    markSettingsChanged();
+  });
+
+  // Matte color picker
+  document.getElementById('opt-matte-color')?.addEventListener('input', (e) => {
+    options.matteColor = (e.target as HTMLInputElement).value;
+    markSettingsChanged();
+  });
+
+  // Strip EXIF toggle
+  document.getElementById('opt-strip-metadata')?.addEventListener('change', (e) => {
+    options.stripMetadata = (e.target as HTMLInputElement).checked;
+    markSettingsChanged();
+  });
+
+  // Parallel Workers slider (live updates worker pool)
+  document.getElementById('engine-workers')?.addEventListener('input', (e) => {
+    engineSettings.maxWorkers = Number((e.target as HTMLInputElement).value);
+    workerPool.updateSettings(engineSettings);
+    syncInspectorUI();
+    updateRuntimeChips();
+  });
+
+  // Memory Budget select (live updates worker pool)
+  document.getElementById('engine-memory')?.addEventListener('change', (e) => {
+    engineSettings.memoryBudgetMB = Number((e.target as HTMLSelectElement).value);
+    workerPool.updateSettings(engineSettings);
+    updateTelemetryBar();
+  });
+
+  // PWA Install button
+  document.getElementById('install-pwa-btn')?.addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    await deferredInstallPrompt.prompt();
+    const { outcome } = await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    updateRuntimeChips();
+    if (outcome === 'accepted') {
+      showToast('PixelForge installed as a standalone local app.');
+    }
+  });
+}
+
+// ---- Runtime Boot ----
+
+workerPool.onTelemetry((next) => {
+  telemetry = next;
+  updateRuntimeChips();
+  updateTelemetryBar();
+});
+
+window.addEventListener('online', () => {
+  isOnline = true;
+  updateRuntimeChips();
+});
+
+window.addEventListener('offline', () => {
+  isOnline = false;
+  updateRuntimeChips();
+});
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e as BeforeInstallPromptEvent;
+  updateRuntimeChips();
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  updateRuntimeChips();
+});
+
+registerSW({
+  immediate: true,
+  onOfflineReady() {
+    offlineReady = true;
+    updateRuntimeChips();
+    showToast('Offline mode ready — PixelForge & codecs cached locally.');
+  },
+});
+
+mountApp();
+
+void outputStorage.init().then((usingOpfs) => {
+  opfsReady = usingOpfs;
+  updateRuntimeChips();
+});
