@@ -2,6 +2,8 @@ import './styles/main.css';
 import { registerSW } from 'virtual:pwa-register';
 import { inspectExifMetadata } from './engine/exif';
 import { formatBytes, inspectImageHeader } from './engine/formatDetect';
+import { mergeQueueToPdf } from './engine/pdfMerger';
+import { createPdfPageThumbnail, inspectPdfFile } from './engine/pdfRasterizer';
 import { generateSampleImage } from './engine/sampleGenerator';
 import { outputStorage } from './engine/storage';
 import { ConversionWorkerPool, type PoolTelemetry } from './engine/workerPool';
@@ -13,6 +15,7 @@ import {
   type FileItem,
   type FitStrategy,
   type OutputFormat,
+  type PdfPageSize,
   type ResizeMode,
 } from './types/converter';
 import { openCompareModal } from './ui/compareModal';
@@ -24,7 +27,7 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 const CORE_FORMATS: OutputFormat[] = ['webp', 'avif', 'jpeg', 'png'];
-const EXTENDED_FORMATS: OutputFormat[] = ['jxl', 'tiff', 'gif', 'bmp', 'ico', 'svg'];
+const EXTENDED_FORMATS: OutputFormat[] = ['jxl', 'tiff', 'gif', 'bmp', 'ico', 'svg', 'pdf'];
 const ICO_SIZE_OPTIONS = [16, 32, 48, 64, 128, 256];
 
 const HARDWARE_CORES = Math.max(
@@ -48,6 +51,8 @@ const options: ConversionOptions = {
   matteColor: '#ffffff',
   stripMetadata: true,
   icoSizes: [16, 32, 48, 64, 128, 256],
+  pdfPageSize: 'fit',
+  pdfDpi: 150,
 };
 
 const engineSettings: EngineSettings = {
@@ -74,6 +79,8 @@ let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
 let settingsDirtySinceRun = false;
 let isZipping = false;
 let zipProgressLabel = '';
+let isMergingPdf = false;
+let mergePdfProgressLabel = '';
 let generatingSample: 'studio' | 'big-6k' | null = null;
 
 // ---- Utilities ----
@@ -271,7 +278,7 @@ function mountApp(): void {
               type="file"
               id="file-input"
               multiple
-              accept="image/*,.heic,.heif,.hif,.jxl,.tif,.tiff,.avif,.webp,.ico,.bmp,.svg"
+              accept="image/*,application/pdf,.pdf,.heic,.heif,.hif,.jxl,.tif,.tiff,.avif,.webp,.ico,.bmp,.svg"
               style="display: none;"
             />
             <input
@@ -291,12 +298,12 @@ function mountApp(): void {
                 </svg>
               </div>
               <div>
-                <h2 id="dropzone-heading">Drop images or folders to convert locally</h2>
+                <h2 id="dropzone-heading">Drop images, PDFs, or folders to convert locally</h2>
                 <p id="dropzone-subtext">
                   Paste from clipboard (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>) or pick files — big-file safe with adaptive RAM budgeting.
                 </p>
                 <div class="dropzone-formats mono" id="dropzone-formats">
-                  PNG · JPEG · WebP · AVIF · JPEG XL · HEIC · TIFF · GIF · BMP · ICO · SVG
+                  PNG · JPEG · WebP · AVIF · JPEG XL · HEIC · TIFF · GIF · BMP · ICO · SVG · PDF
                 </div>
               </div>
             </div>
@@ -349,6 +356,9 @@ function mountApp(): void {
               <button type="button" id="batch-zip-btn" class="btn btn-dark btn-sm" disabled>
                 Download ZIP
               </button>
+              <button type="button" id="batch-merge-pdf-btn" class="btn btn-sm" style="display: none;">
+                Merge to PDF
+              </button>
               <button type="button" id="batch-clear-btn" class="btn btn-danger-ghost btn-sm">
                 Clear All
               </button>
@@ -382,7 +392,7 @@ function mountApp(): void {
             <div class="arch-pillar">
               <h3>Zero-Server Offline PWA</h3>
               <p>
-                Every decode, resize, EXIF strip, and streaming ZIP archive executes strictly in your browser. Installable as a standalone app with cached codecs for offline conversion.
+                Every decode, PDF page render, resize, EXIF strip, and streaming ZIP archive executes strictly in your browser. Installable as a standalone app with cached codecs for offline conversion.
               </p>
             </div>
           </section>
@@ -504,6 +514,17 @@ function mountApp(): void {
               </label>
             </div>
 
+            <div class="control-row" id="pdf-page-size-row" style="display: none;">
+              <div class="field-group">
+                <label for="opt-pdf-page-size">PDF Page Size</label>
+                <select id="opt-pdf-page-size" class="select-input">
+                  <option value="fit" ${options.pdfPageSize === 'fit' ? 'selected' : ''}>Fit to Image (Exact, No Margins)</option>
+                  <option value="a4" ${options.pdfPageSize === 'a4' ? 'selected' : ''}>A4 (Auto Portrait / Landscape)</option>
+                  <option value="letter" ${options.pdfPageSize === 'letter' ? 'selected' : ''}>US Letter (Auto Portrait / Landscape)</option>
+                </select>
+              </div>
+            </div>
+
             <div class="control-row" id="ico-sizes-row" style="display: none;">
               <div class="control-label-row">
                 <span>Icon Resolutions (px)</span>
@@ -533,6 +554,17 @@ function mountApp(): void {
             <div class="section-head">
               <h2 class="section-title">Resize &amp; Canvas</h2>
               <span class="section-hint" id="resize-hint">Keep original</span>
+            </div>
+
+            <div class="control-row" id="pdf-dpi-row" style="display: none;">
+              <div class="field-group">
+                <label for="opt-pdf-dpi">PDF Input Render Resolution</label>
+                <select id="opt-pdf-dpi" class="select-input">
+                  <option value="150" ${options.pdfDpi === 150 ? 'selected' : ''}>150 DPI · Standard (Fast &amp; Balanced)</option>
+                  <option value="200" ${options.pdfDpi === 200 ? 'selected' : ''}>200 DPI · Sharp Document</option>
+                  <option value="300" ${options.pdfDpi === 300 ? 'selected' : ''}>300 DPI · Print Quality (High RAM)</option>
+                </select>
+              </div>
             </div>
 
             <div class="control-row">
@@ -666,10 +698,13 @@ function mountApp(): void {
 
           <div class="inspector-cta">
             <button type="button" id="inspector-convert-btn" class="btn btn-primary" disabled>
-              Add Images to Convert
+              Add Images or PDFs to Convert
             </button>
             <button type="button" id="inspector-zip-btn" class="btn btn-dark" disabled>
               Download All (.zip)
+            </button>
+            <button type="button" id="inspector-merge-pdf-btn" class="btn" style="display: none;">
+              Merge Queue to Single PDF
             </button>
           </div>
         </aside>
@@ -769,12 +804,19 @@ function syncInspectorUI(): void {
   const losslessRow = document.getElementById('lossless-row');
   setVisible(
     losslessRow,
-    options.format === 'webp' || options.format === 'avif' || options.format === 'jxl',
+    options.format === 'webp' ||
+      options.format === 'avif' ||
+      options.format === 'jxl' ||
+      options.format === 'pdf',
   );
 
   setVisible(document.getElementById('mozjpeg-row'), options.format === 'jpeg');
   setVisible(document.getElementById('oxipng-row'), options.format === 'png');
+  setVisible(document.getElementById('pdf-page-size-row'), options.format === 'pdf');
   setVisible(document.getElementById('ico-sizes-row'), options.format === 'ico');
+
+  const hasPdfInQueue = items.some((i) => i.detectedFormat === 'pdf');
+  setVisible(document.getElementById('pdf-dpi-row'), hasPdfInQueue);
 
   const icoCount = document.getElementById('opt-ico-count');
   if (icoCount) {
@@ -821,8 +863,8 @@ function syncInspectorUI(): void {
   const scaleVal = document.getElementById('opt-scale-percent-val');
   if (scaleVal) scaleVal.textContent = `${options.scalePercent}%`;
 
-  // Matte color for opaque formats (JPEG, BMP)
-  setVisible(document.getElementById('matte-color-row'), !spec.supportsAlpha);
+  // Matte color for opaque formats (JPEG, BMP, PDF) or when PDF input is present
+  setVisible(document.getElementById('matte-color-row'), !spec.supportsAlpha || hasPdfInQueue);
   const matteHex = document.getElementById('opt-matte-hex');
   if (matteHex) matteHex.textContent = options.matteColor.toUpperCase();
 
@@ -847,7 +889,11 @@ function syncInspectorUI(): void {
         ? ' · Lossless'
         : ` · Q${options.quality}`
       : '';
-    targetSummary.textContent = `Target: ${spec.label}${qPart}`;
+    const pagePart =
+      options.format === 'pdf'
+        ? ` · ${options.pdfPageSize === 'a4' ? 'A4' : options.pdfPageSize === 'letter' ? 'Letter' : 'Fit'}`
+        : '';
+    targetSummary.textContent = `Target: ${spec.label}${qPart}${pagePart}`;
   }
 
   updateBatchAndCtaState();
@@ -865,8 +911,8 @@ function updateWorkspaceVisibility(): void {
   }
   if (heading) {
     heading.textContent = hasFiles
-      ? 'Add more images or drop a folder'
-      : 'Drop images or folders to convert locally';
+      ? 'Add more images, PDFs, or drop a folder'
+      : 'Drop images, PDFs, or folders to convert locally';
   }
   if (subtext) {
     subtext.innerHTML = hasFiles
@@ -878,8 +924,8 @@ function updateWorkspaceVisibility(): void {
   setVisible(document.getElementById('telemetry-bar'), hasFiles);
   setVisible(document.getElementById('queue-panel'), hasFiles);
 
+  syncInspectorUI();
   updateTelemetryBar();
-  updateBatchAndCtaState();
 }
 
 function updateTelemetryBar(): void {
@@ -950,9 +996,11 @@ function updateBatchAndCtaState(): void {
 
   const batchConvertBtn = document.getElementById('batch-convert-btn') as HTMLButtonElement | null;
   const batchZipBtn = document.getElementById('batch-zip-btn') as HTMLButtonElement | null;
+  const batchMergePdfBtn = document.getElementById('batch-merge-pdf-btn') as HTMLButtonElement | null;
   const batchClearBtn = document.getElementById('batch-clear-btn') as HTMLButtonElement | null;
   const inspectorConvertBtn = document.getElementById('inspector-convert-btn') as HTMLButtonElement | null;
   const inspectorZipBtn = document.getElementById('inspector-zip-btn') as HTMLButtonElement | null;
+  const inspectorMergePdfBtn = document.getElementById('inspector-merge-pdf-btn') as HTMLButtonElement | null;
 
   const isBusy = processingCount > 0;
 
@@ -970,7 +1018,7 @@ function updateBatchAndCtaState(): void {
   if (inspectorConvertBtn) {
     inspectorConvertBtn.disabled = total === 0 || isBusy;
     if (total === 0) {
-      inspectorConvertBtn.textContent = 'Add Images to Convert';
+      inspectorConvertBtn.textContent = 'Add Images or PDFs to Convert';
     } else if (isBusy) {
       inspectorConvertBtn.textContent = `Converting (${processingCount} active)…`;
     } else if (pendingCount > 0) {
@@ -996,6 +1044,21 @@ function updateBatchAndCtaState(): void {
         : 'Download All (.zip)';
   }
 
+  const showMergePdf = total >= 2;
+  const mergeDisabled = total < 2 || isBusy || isMergingPdf;
+  if (batchMergePdfBtn) {
+    setVisible(batchMergePdfBtn, showMergePdf);
+    batchMergePdfBtn.disabled = mergeDisabled;
+    batchMergePdfBtn.textContent = isMergingPdf ? mergePdfProgressLabel : 'Merge to PDF';
+  }
+  if (inspectorMergePdfBtn) {
+    setVisible(inspectorMergePdfBtn, showMergePdf);
+    inspectorMergePdfBtn.disabled = mergeDisabled;
+    inspectorMergePdfBtn.textContent = isMergingPdf
+      ? mergePdfProgressLabel
+      : `Merge ${total} Pages into Single PDF`;
+  }
+
   if (batchClearBtn) {
     batchClearBtn.disabled = total === 0;
   }
@@ -1017,6 +1080,12 @@ function updateBatchAndCtaState(): void {
 // ---- Queue Row Rendering & Granular Patching ----
 
 function buildExifBadgeHtml(item: FileItem): string {
+  if (item.detectedFormat === 'pdf') {
+    if (item.pdfPage && item.pdfTotalPages && item.pdfTotalPages > 1) {
+      return `<span class="badge mono">p.${item.pdfPage}/${item.pdfTotalPages}</span>`;
+    }
+    return '<span class="badge">Document</span>';
+  }
   if (item.exif.hasExif) {
     const details = [
       item.exif.make,
@@ -1114,6 +1183,7 @@ function buildRowInnerHtml(item: FileItem): string {
 
   const isProcessing = item.status === 'processing';
   const isDone = item.status === 'done' && Boolean(item.storageKey);
+  const compareLabel = item.outputMime === 'application/pdf' ? 'Preview' : 'Compare';
 
   return `
     <div class="item-thumb">${thumbHtml}</div>
@@ -1132,7 +1202,7 @@ function buildRowInnerHtml(item: FileItem): string {
     <div class="item-actions">
       ${
         isDone
-          ? `<button type="button" class="btn btn-ghost btn-sm" data-action="compare">Compare</button>
+          ? `<button type="button" class="btn btn-ghost btn-sm" data-action="compare">${compareLabel}</button>
              <button type="button" class="btn btn-dark btn-sm" data-action="download">Download</button>`
           : ''
       }
@@ -1194,6 +1264,7 @@ async function addFiles(rawFiles: File[]): Promise<void> {
 
   let addedCount = 0;
   let skippedCount = 0;
+  let pdfPagesAdded = 0;
 
   for (const file of rawFiles) {
     if (file.size === 0 || file.name.startsWith('.')) {
@@ -1201,10 +1272,76 @@ async function addFiles(rawFiles: File[]): Promise<void> {
       continue;
     }
 
-    const [header, exif] = await Promise.all([
-      inspectImageHeader(file),
-      inspectExifMetadata(file),
-    ]);
+    const header = await inspectImageHeader(file);
+
+    // Handle PDF document inputs (expand multi-page PDFs into individual queue items)
+    if (header.format === 'pdf') {
+      try {
+        const pdfInfo = await inspectPdfFile(file);
+        const totalPages = pdfInfo.pageCount;
+        const baseName = stripExtension(file.name || 'document.pdf');
+        const padWidth = String(totalPages).length;
+
+        for (const pageMeta of pdfInfo.pages) {
+          const estPxW = Math.round((pageMeta.widthPt * options.pdfDpi) / 72);
+          const estPxH = Math.round((pageMeta.heightPt * options.pdfDpi) / 72);
+          const pageLabel =
+            totalPages > 1
+              ? `${baseName}-p${String(pageMeta.pageNumber).padStart(padWidth, '0')}.pdf`
+              : file.name || 'document.pdf';
+
+          const isBigFile =
+            file.size > 20 * 1024 * 1024 || estPxW * estPxH > 20_000_000;
+
+          const item: FileItem = {
+            id: generateId(),
+            file,
+            name: pageLabel,
+            size: Math.max(1, Math.round(file.size / totalPages)),
+            detectedFormat: 'pdf',
+            width: estPxW,
+            height: estPxH,
+            exif: { hasExif: false },
+            status: 'queued',
+            stage: 'Queued',
+            progress: 0,
+            isBigFile,
+            pdfPage: pageMeta.pageNumber,
+            pdfTotalPages: totalPages,
+          };
+
+          items.push(item);
+          appendQueueRow(item);
+          addedCount++;
+          pdfPagesAdded++;
+
+          // Generate lightweight thumbnails for the first 12 pages to keep huge PDFs fast
+          if (pageMeta.pageNumber <= 12) {
+            void createPdfPageThumbnail(file, pageMeta.pageNumber).then((url) => {
+              if (!url) return;
+              const stillPresent = items.find((x) => x.id === item.id);
+              if (!stillPresent) {
+                URL.revokeObjectURL(url);
+                return;
+              }
+              if (stillPresent.thumbUrl) {
+                URL.revokeObjectURL(stillPresent.thumbUrl);
+              }
+              stillPresent.thumbUrl = url;
+              patchQueueRowThumb(stillPresent);
+            });
+          }
+        }
+      } catch (err) {
+        showToast(
+          `Could not read PDF "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+        skippedCount++;
+      }
+      continue;
+    }
+
+    const exif = await inspectExifMetadata(file);
 
     if (header.format === 'unknown' && !file.type.startsWith('image/')) {
       skippedCount++;
@@ -1252,10 +1389,16 @@ async function addFiles(rawFiles: File[]): Promise<void> {
 
   updateWorkspaceVisibility();
 
-  if (addedCount > 0 && skippedCount > 0) {
-    showToast(`Added ${addedCount} image${addedCount === 1 ? '' : 's'} (skipped ${skippedCount} non-image files).`);
+  if (pdfPagesAdded > 0 && addedCount === pdfPagesAdded) {
+    showToast(
+      `Loaded ${pdfPagesAdded} PDF ${pdfPagesAdded === 1 ? 'page' : 'pages'} — ready to convert.`,
+    );
+  } else if (addedCount > 0 && skippedCount > 0) {
+    showToast(
+      `Added ${addedCount} ${addedCount === 1 ? 'file' : 'files'} (skipped ${skippedCount} unsupported files).`,
+    );
   } else if (addedCount === 0 && skippedCount > 0) {
-    showToast('No supported image files found in selection.');
+    showToast('No supported image or PDF files found in selection.');
   }
 }
 
@@ -1453,6 +1596,38 @@ async function handleDownloadZip(): Promise<void> {
   }
 }
 
+async function handleMergePdf(): Promise<void> {
+  if (isMergingPdf || items.length < 2) return;
+
+  const snapshot = [...items];
+  const runOptions: ConversionOptions = {
+    ...options,
+    icoSizes: [...options.icoSizes],
+  };
+
+  isMergingPdf = true;
+  mergePdfProgressLabel = `Merging 0/${snapshot.length}…`;
+  updateBatchAndCtaState();
+
+  try {
+    const pdfBlob = await mergeQueueToPdf(snapshot, runOptions, (completed, total) => {
+      mergePdfProgressLabel = `Merging ${completed}/${total}…`;
+      updateBatchAndCtaState();
+    });
+    const stamp = new Date().toISOString().slice(0, 10);
+    triggerDownload(pdfBlob, `pixelforge-merged-${stamp}.pdf`);
+    showToast(
+      `Merged ${snapshot.length} pages into PDF (${formatBytes(pdfBlob.size)}).`,
+    );
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'PDF merge failed.');
+  } finally {
+    isMergingPdf = false;
+    mergePdfProgressLabel = '';
+    updateBatchAndCtaState();
+  }
+}
+
 async function handleGenerateSample(preset: 'studio' | 'big-6k'): Promise<void> {
   if (generatingSample !== null) return;
   generatingSample = preset;
@@ -1560,21 +1735,24 @@ function bindEvents(): void {
     if (!dt) return;
     const pastedFiles: File[] = [];
     for (const item of Array.from(dt.items)) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
+      if (
+        item.kind === 'file' &&
+        (item.type.startsWith('image/') || item.type === 'application/pdf')
+      ) {
         const f = item.getAsFile();
         if (f) pastedFiles.push(f);
       }
     }
     if (pastedFiles.length === 0 && dt.files.length > 0) {
       for (const f of Array.from(dt.files)) {
-        if (f.type.startsWith('image/')) pastedFiles.push(f);
+        if (f.type.startsWith('image/') || f.type === 'application/pdf') pastedFiles.push(f);
       }
     }
     if (pastedFiles.length > 0) {
       e.preventDefault();
       void addFiles(pastedFiles).then(() => {
         showToast(
-          `Pasted ${pastedFiles.length} image${pastedFiles.length === 1 ? '' : 's'} from clipboard.`,
+          `Pasted ${pastedFiles.length} ${pastedFiles.length === 1 ? 'file' : 'files'} from clipboard.`,
         );
       });
     }
@@ -1592,6 +1770,12 @@ function bindEvents(): void {
   });
   document.getElementById('inspector-zip-btn')?.addEventListener('click', () => {
     void handleDownloadZip();
+  });
+  document.getElementById('batch-merge-pdf-btn')?.addEventListener('click', () => {
+    void handleMergePdf();
+  });
+  document.getElementById('inspector-merge-pdf-btn')?.addEventListener('click', () => {
+    void handleMergePdf();
   });
   document.getElementById('batch-clear-btn')?.addEventListener('click', () => {
     handleClearAll();
@@ -1660,6 +1844,18 @@ function bindEvents(): void {
   // OxiPNG toggle
   document.getElementById('opt-oxipng')?.addEventListener('change', (e) => {
     options.optimizePng = (e.target as HTMLInputElement).checked;
+    markSettingsChanged();
+  });
+
+  // PDF Page Size select
+  document.getElementById('opt-pdf-page-size')?.addEventListener('change', (e) => {
+    options.pdfPageSize = (e.target as HTMLSelectElement).value as PdfPageSize;
+    markSettingsChanged();
+  });
+
+  // PDF Input Render DPI select
+  document.getElementById('opt-pdf-dpi')?.addEventListener('change', (e) => {
+    options.pdfDpi = Number((e.target as HTMLSelectElement).value);
     markSettingsChanged();
   });
 

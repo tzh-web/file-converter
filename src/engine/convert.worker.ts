@@ -12,8 +12,10 @@ import {
   encodeSvgWrapper,
   extractBestIcoFrame,
   packPngFramesToIco,
+  parseHexColor,
 } from './binaryCodecs';
 import { extractJpegExifSegment, injectJpegExifSegment } from './exif';
+import { encodeSinglePagePdf, rgbaToRgbBytes } from './pdfCodec';
 import {
   decodeAvifWasm,
   decodeHeicWasm,
@@ -549,6 +551,47 @@ async function handleConvert(req: WorkerConvertRequest): Promise<void> {
           geom.targetHeight,
         );
         codecUsed = 'Self-Contained SVG';
+        break;
+      }
+
+      case 'pdf': {
+        const pageLabel =
+          options.pdfPageSize === 'a4'
+            ? 'A4'
+            : options.pdfPageSize === 'letter'
+              ? 'Letter'
+              : 'Fit';
+        if (options.lossless) {
+          const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+          const imgData = ctx.getImageData(0, 0, geom.targetWidth, geom.targetHeight);
+          const rgb = rgbaToRgbBytes(imgData.data, parseHexColor(options.matteColor));
+          outputBuffer = encodeSinglePagePdf(
+            {
+              encoding: 'flate-rgb',
+              rgbBytes: rgb,
+              width: geom.targetWidth,
+              height: geom.targetHeight,
+            },
+            options.pdfPageSize,
+          );
+          codecUsed = `PDF 1.4 Lossless (${pageLabel})`;
+        } else {
+          const blob = await canvas.convertToBlob({
+            type: 'image/jpeg',
+            quality: options.quality / 100,
+          });
+          const jpegBuf = await blob.arrayBuffer();
+          outputBuffer = encodeSinglePagePdf(
+            {
+              encoding: 'jpeg',
+              bytes: new Uint8Array(jpegBuf),
+              width: geom.targetWidth,
+              height: geom.targetHeight,
+            },
+            options.pdfPageSize,
+          );
+          codecUsed = `PDF 1.4 (${pageLabel})`;
+        }
         break;
       }
 

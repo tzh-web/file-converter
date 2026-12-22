@@ -313,7 +313,18 @@ export function openCompareModal(item: FileItem, outputBlob: Blob): void {
     frame.addEventListener('pointercancel', onPointerUp);
   };
 
-  renderSplitView();
+  if ((item.outputMime || outputBlob.type || '').toLowerCase() === 'application/pdf') {
+    const iframe = document.createElement('iframe');
+    iframe.src = outputUrl;
+    iframe.title = item.outputName || 'PDF preview';
+    iframe.style.width = '100%';
+    iframe.style.height = '64vh';
+    iframe.style.border = 'none';
+    iframe.style.background = '#ffffff';
+    stage.replaceChildren(iframe);
+  } else {
+    renderSplitView();
+  }
 
   // ---- Footer ----
   const foot = document.createElement('div');

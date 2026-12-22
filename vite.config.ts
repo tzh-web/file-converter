@@ -14,6 +14,7 @@ export default defineConfig({
       '@jsquash/oxipng',
       '@jsquash/webp',
       'libheif-js',
+      'pdfjs-dist',
     ],
   },
   assetsInclude: ['**/*.wasm'],
@@ -30,7 +31,7 @@ export default defineConfig({
         name: 'PixelForge — Local Big-File Image Converter',
         short_name: 'PixelForge',
         description:
-          'Fast, 100% client-side image converter supporting big files, batch ZIP export, and offline WASM codecs with zero server uploads.',
+          'Fast, 100% client-side image & PDF converter supporting big files, batch ZIP export, and offline WASM codecs with zero server uploads.',
         theme_color: '#f6f5f2',
         background_color: '#f6f5f2',
         display: 'standalone',
@@ -53,7 +54,7 @@ export default defineConfig({
       },
       workbox: {
         maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
+        globPatterns: ['**/*.{js,mjs,css,html,svg,png,ico,woff2}'],
         runtimeCaching: [
           {
             urlPattern: /\.wasm$/i,

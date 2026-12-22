@@ -24,6 +24,7 @@ const EXT_MAP: Record<string, InputFormat> = {
   heic: 'heic',
   heif: 'heic',
   hif: 'heic',
+  pdf: 'pdf',
 };
 
 function readAscii(bytes: Uint8Array, start: number, len: number): string {
@@ -60,6 +61,13 @@ export function detectFormatFromBytes(
   fileName: string,
   mimeType = '',
 ): InputFormat {
+  if (bytes.length >= 5) {
+    // PDF: %PDF-
+    if (readAscii(bytes, 0, 5) === '%PDF-') {
+      return 'pdf';
+    }
+  }
+
   if (bytes.length >= 12) {
     // PNG: 89 50 4E 47 0D 0A 1A 0A
     if (
@@ -159,6 +167,7 @@ export function detectFormatFromBytes(
     return EXT_MAP[ext];
   }
   const normalizedMime = mimeType.toLowerCase();
+  if (normalizedMime.includes('pdf')) return 'pdf';
   if (normalizedMime.includes('svg')) return 'svg';
   if (normalizedMime.includes('heic') || normalizedMime.includes('heif')) return 'heic';
   if (normalizedMime.includes('avif')) return 'avif';

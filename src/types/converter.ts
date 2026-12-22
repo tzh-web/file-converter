@@ -8,7 +8,8 @@ export type OutputFormat =
   | 'gif'
   | 'bmp'
   | 'ico'
-  | 'svg';
+  | 'svg'
+  | 'pdf';
 
 export type InputFormat =
   | OutputFormat
@@ -18,6 +19,8 @@ export type InputFormat =
 export type ResizeMode = 'original' | 'fit' | 'exact' | 'percent';
 
 export type FitStrategy = 'contain' | 'cover' | 'stretch';
+
+export type PdfPageSize = 'fit' | 'a4' | 'letter';
 
 export interface FormatSpec {
   id: OutputFormat;
@@ -153,6 +156,18 @@ export const FORMAT_SPECS: Record<OutputFormat, FormatSpec> = {
     engineLabel: 'Embedded ViewBox',
     hint: 'Self-contained SVG wrapper',
   },
+  pdf: {
+    id: 'pdf',
+    label: 'PDF',
+    ext: 'pdf',
+    mime: 'application/pdf',
+    supportsQuality: true,
+    supportsLossless: true,
+    supportsAlpha: false,
+    category: 'extended',
+    engineLabel: 'PDF 1.4 Engine',
+    hint: 'Print-ready document (Fit / A4 / Letter)',
+  },
 };
 
 export interface ConversionOptions {
@@ -170,6 +185,8 @@ export interface ConversionOptions {
   matteColor: string;
   stripMetadata: boolean;
   icoSizes: number[];
+  pdfPageSize: PdfPageSize;
+  pdfDpi: number;
 }
 
 export interface ExifSummary {
@@ -207,6 +224,8 @@ export interface FileItem {
   metadataStripped?: boolean;
   thumbUrl?: string;
   isBigFile: boolean;
+  pdfPage?: number;
+  pdfTotalPages?: number;
 }
 
 export interface EngineSettings {

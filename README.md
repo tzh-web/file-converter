@@ -26,8 +26,9 @@ PixelForge converts, resizes, strips metadata from, and packages images directly
 | **BMP** | `.bmp`, `.dib` | Yes | Yes | Pure TS 24-bit BMP | No | Yes | No (matte fill) |
 | **ICO** | `.ico` | Yes | Yes | Pure TS multi-size PNG-in-ICO (16–256px) | No | Yes | Yes |
 | **SVG** | `.svg` | Yes | Yes | Vector rasterizer (in) / Embedded ViewBox wrapper (out) | No | Yes | Yes |
+| **PDF** | `.pdf` | Yes | Yes | `pdfjs-dist` multi-page rasterizer (in) / Pure TS PDF 1.4 encoder & batch merger (out) | Yes | Yes | No (matte fill) |
 
-Additional processing controls include flexible resizing (`original`, `fit`, `exact`, `percent` with `contain`, `cover`, or `stretch`), customizable matte background compositing for non-alpha targets, and header-slice EXIF/metadata inspection & stripping (with optional JPEG EXIF preservation).
+Additional processing controls include flexible resizing (`original`, `fit`, `exact`, `percent` with `contain`, `cover`, or `stretch`), customizable matte background compositing for non-alpha targets, PDF page size presets (`Fit to Image`, `A4`, `US Letter`), configurable PDF input render DPI (`150` / `200` / `300 DPI`), one-click **Merge Queue to Single PDF**, and header-slice EXIF/metadata inspection & stripping (with optional JPEG EXIF preservation).
 
 ## Big-File Architecture
 

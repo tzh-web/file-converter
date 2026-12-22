@@ -6,6 +6,7 @@ import type {
   WorkerResponseMessage,
   WorkerResultMessage,
 } from '../types/converter';
+import { rasterizePdfPage } from './pdfRasterizer';
 import { rasterizeSvgFile } from './svgRasterizer';
 
 interface QueuedJob {
@@ -245,6 +246,19 @@ export class ConversionWorkerPool {
       if (job.item.detectedFormat === 'svg') {
         job.onProgress('Rasterizing SVG vector', 12);
         const raster = await rasterizeSvgFile(job.item.file, job.options);
+        preDecodedRgba = raster.rgba;
+        preDecodedWidth = raster.width;
+        preDecodedHeight = raster.height;
+        buffer = new ArrayBuffer(0);
+      } else if (job.item.detectedFormat === 'pdf') {
+        const pageNum = job.item.pdfPage ?? 1;
+        job.onProgress(`Rendering PDF page ${pageNum} (${job.options.pdfDpi} DPI)`, 12);
+        const raster = await rasterizePdfPage(
+          job.item.file,
+          pageNum,
+          job.options.pdfDpi,
+          job.options.matteColor,
+        );
         preDecodedRgba = raster.rgba;
         preDecodedWidth = raster.width;
         preDecodedHeight = raster.height;

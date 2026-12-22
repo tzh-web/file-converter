@@ -11,6 +11,7 @@ const ALREADY_COMPRESSED_EXTS = new Set([
   'jxl',
   'gif',
   'ico',
+  'pdf',
 ]);
 
 /**
