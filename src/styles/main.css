@@ -686,6 +686,65 @@ button {
   color: var(--text-muted);
 }
 
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  min-height: 44px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: #faf9f7;
+  color: var(--text-primary);
+  text-align: left;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast),
+    color var(--transition-fast), transform var(--transition-fast);
+}
+
+.preset-btn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+}
+
+.preset-btn:active {
+  transform: translateY(1px);
+}
+
+.preset-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.preset-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-primary);
+}
+
+.preset-btn.active .preset-title {
+  color: var(--accent);
+}
+
+.preset-meta {
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--text-muted);
+}
+
+.preset-btn.active .preset-meta {
+  color: var(--text-secondary);
+}
+
 .format-group-label {
   font-size: 11px;
   font-weight: 600;
@@ -1219,18 +1278,143 @@ input[type='range']::-webkit-slider-thumb:hover {
 }
 
 @media (max-width: 640px) {
+  html,
+  body {
+    overflow-x: clip;
+  }
+
   .topbar-inner {
-    padding: 10px 16px;
+    padding: 10px 14px;
+    gap: 10px;
+  }
+
+  .runtime-strip {
+    gap: 6px;
+  }
+
+  .stat-chip {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+
+  .workbench {
+    padding: 12px;
+    gap: 14px;
+  }
+
+  .dropzone {
+    padding: 20px 14px;
+  }
+
+  .dropzone.compact {
+    padding: 14px;
+    gap: 12px;
+  }
+
+  .dropzone-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .dropzone-actions .btn {
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 10px;
+    white-space: normal;
+    text-align: center;
+  }
+
+  #pick-photos-btn,
+  #take-photo-btn {
+    min-height: 46px;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .telemetry-bar {
+    padding: 12px;
+    gap: 12px;
+  }
+
+  .telemetry-metrics {
+    width: 100%;
+    gap: 12px;
+  }
+
+  .memory-meter {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .batch-actions {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .batch-actions .btn {
+    min-height: 38px;
+  }
+
+  .queue-header {
+    padding: 10px 12px;
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .queue-item {
     grid-template-columns: 44px minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .item-thumb {
+    width: 44px;
+    height: 44px;
+  }
+
+  .item-top {
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .item-actions {
     grid-column: 1 / -1;
     justify-content: flex-end;
-    padding-top: 6px;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .item-actions .btn {
+    min-height: 36px;
+  }
+
+  .inspector-section {
+    padding: 14px;
+  }
+
+  .format-caption {
+    flex-wrap: wrap;
+  }
+
+  .format-btn {
+    min-height: 38px;
+  }
+
+  .segmented button {
+    min-height: 36px;
+  }
+
+  .modal-backdrop {
+    padding: 10px;
+  }
+
+  .toast-stack {
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
   }
 }

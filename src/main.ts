@@ -30,6 +30,114 @@ const CORE_FORMATS: OutputFormat[] = ['webp', 'avif', 'jpeg', 'png'];
 const EXTENDED_FORMATS: OutputFormat[] = ['jxl', 'tiff', 'gif', 'bmp', 'ico', 'svg', 'pdf'];
 const ICO_SIZE_OPTIONS = [16, 32, 48, 64, 128, 256];
 
+interface PhonePreset {
+  id: string;
+  domId: string;
+  label: string;
+  meta: string;
+  patch: Partial<ConversionOptions>;
+  matches: (opts: ConversionOptions) => boolean;
+}
+
+const PHONE_PRESETS: PhonePreset[] = [
+  {
+    id: 'share-jpg',
+    domId: 'preset-share-jpg',
+    label: 'Phone Share (JPG)',
+    meta: '2048px · Q85 · Clean',
+    patch: {
+      format: 'jpeg',
+      quality: 85,
+      useMozJpeg: true,
+      resizeMode: 'fit',
+      maxWidth: 2048,
+      maxHeight: 2048,
+      stripMetadata: true,
+      lossless: false,
+    },
+    matches: (o) =>
+      o.format === 'jpeg' &&
+      o.quality === 85 &&
+      o.useMozJpeg === true &&
+      o.resizeMode === 'fit' &&
+      o.maxWidth === 2048 &&
+      o.maxHeight === 2048 &&
+      o.stripMetadata === true &&
+      o.lossless === false,
+  },
+  {
+    id: 'compact-webp',
+    domId: 'preset-compact-webp',
+    label: 'Compact (WebP)',
+    meta: '2048px · Q80 · Tiny',
+    patch: {
+      format: 'webp',
+      quality: 80,
+      lossless: false,
+      effort: 4,
+      resizeMode: 'fit',
+      maxWidth: 2048,
+      maxHeight: 2048,
+      stripMetadata: true,
+    },
+    matches: (o) =>
+      o.format === 'webp' &&
+      o.quality === 80 &&
+      o.lossless === false &&
+      o.effort === 4 &&
+      o.resizeMode === 'fit' &&
+      o.maxWidth === 2048 &&
+      o.maxHeight === 2048 &&
+      o.stripMetadata === true,
+  },
+  {
+    id: 'original-jpg',
+    domId: 'preset-original-jpg',
+    label: 'High-Res (JPG)',
+    meta: 'Original · Q92 · MozJPEG',
+    patch: {
+      format: 'jpeg',
+      quality: 92,
+      useMozJpeg: true,
+      resizeMode: 'original',
+      stripMetadata: true,
+      lossless: false,
+    },
+    matches: (o) =>
+      o.format === 'jpeg' &&
+      o.quality === 92 &&
+      o.useMozJpeg === true &&
+      o.resizeMode === 'original' &&
+      o.stripMetadata === true &&
+      o.lossless === false,
+  },
+  {
+    id: 'scan-pdf',
+    domId: 'preset-scan-pdf',
+    label: 'Scan → A4 PDF',
+    meta: 'A4 · 2400px · Q85',
+    patch: {
+      format: 'pdf',
+      quality: 85,
+      lossless: false,
+      pdfPageSize: 'a4',
+      resizeMode: 'fit',
+      maxWidth: 2400,
+      maxHeight: 2400,
+      stripMetadata: true,
+    },
+    matches: (o) =>
+      o.format === 'pdf' &&
+      o.quality === 85 &&
+      o.lossless === false &&
+      o.pdfPageSize === 'a4' &&
+      o.resizeMode === 'fit' &&
+      o.maxWidth === 2400 &&
+      o.maxHeight === 2400 &&
+      o.stripMetadata === true,
+  },
+];
+
 const HARDWARE_CORES = Math.max(
   1,
   Math.min(8, typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4),
@@ -81,7 +189,39 @@ let isZipping = false;
 let zipProgressLabel = '';
 let isMergingPdf = false;
 let mergePdfProgressLabel = '';
+let isSharing = false;
 let generatingSample: 'studio' | 'big-6k' | null = null;
+
+function canShareFiles(files: File[]): boolean {
+  if (
+    typeof navigator === 'undefined' ||
+    typeof navigator.share !== 'function' ||
+    typeof navigator.canShare !== 'function'
+  ) {
+    return false;
+  }
+  try {
+    return navigator.canShare({ files });
+  } catch {
+    return false;
+  }
+}
+
+const supportsFileShare: boolean = (() => {
+  try {
+    if (typeof File === 'undefined') return false;
+    return canShareFiles([new File([''], 't.jpg', { type: 'image/jpeg' })]);
+  } catch {
+    return false;
+  }
+})();
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
 
 // ---- Utilities ----
 
@@ -276,6 +416,20 @@ function mountApp(): void {
           <div class="dropzone" id="dropzone">
             <input
               type="file"
+              id="photos-input"
+              multiple
+              accept="image/*"
+              style="display: none;"
+            />
+            <input
+              type="file"
+              id="camera-input"
+              accept="image/*"
+              capture="environment"
+              style="display: none;"
+            />
+            <input
+              type="file"
               id="file-input"
               multiple
               accept="image/*,application/pdf,.pdf,.heic,.heif,.hif,.jxl,.tif,.tiff,.avif,.webp,.ico,.bmp,.svg"
@@ -292,15 +446,15 @@ function mountApp(): void {
             <div class="dropzone-lead">
               <div class="dropzone-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="17 8 12 3 7 8" />
-                  <line x1="12" y1="3" x2="12" y2="15" />
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <path d="m21 15-5-5L5 21" />
                 </svg>
               </div>
               <div>
-                <h2 id="dropzone-heading">Drop images, PDFs, or folders to convert locally</h2>
+                <h2 id="dropzone-heading">Choose Photos or drop images &amp; PDFs</h2>
                 <p id="dropzone-subtext">
-                  Paste from clipboard (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>) or pick files — big-file safe with adaptive RAM budgeting.
+                  Pick directly from your phone gallery, snap a photo, paste (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>), or drop files — 100% local &amp; big-file safe.
                 </p>
                 <div class="dropzone-formats mono" id="dropzone-formats">
                   PNG · JPEG · WebP · AVIF · JPEG XL · HEIC · TIFF · GIF · BMP · ICO · SVG · PDF
@@ -309,11 +463,26 @@ function mountApp(): void {
             </div>
 
             <div class="dropzone-actions">
-              <button type="button" id="pick-files-btn" class="btn btn-dark">
-                Select Files
+              <button type="button" id="pick-photos-btn" class="btn btn-primary">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="2.5" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <path d="m21 15-5-5L5 21" />
+                </svg>
+                Choose Photos
               </button>
-              <button type="button" id="pick-folder-btn" class="btn">
-                Select Folder
+              <button type="button" id="take-photo-btn" class="btn btn-dark">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z" />
+                  <circle cx="12" cy="13" r="3" />
+                </svg>
+                Take Photo
+              </button>
+              <button type="button" id="pick-files-btn" class="btn">
+                Files &amp; PDF
+              </button>
+              <button type="button" id="pick-folder-btn" class="btn btn-ghost">
+                Folder
               </button>
               <button type="button" id="sample-hd-btn" class="btn btn-ghost">
                 Try HD Studio Sample
@@ -352,6 +521,9 @@ function mountApp(): void {
             <div class="batch-actions">
               <button type="button" id="batch-convert-btn" class="btn btn-primary btn-sm">
                 Convert All
+              </button>
+              <button type="button" id="batch-share-btn" class="btn btn-sm" style="display: none;">
+                Share / Save
               </button>
               <button type="button" id="batch-zip-btn" class="btn btn-dark btn-sm" disabled>
                 Download ZIP
@@ -399,6 +571,29 @@ function mountApp(): void {
         </section>
 
         <aside class="inspector" aria-label="Conversion settings">
+          <div class="inspector-section" id="phone-presets-section">
+            <div class="section-head">
+              <h2 class="section-title">Quick Phone Presets</h2>
+              <span class="section-hint">One-tap setup</span>
+            </div>
+            <div class="preset-grid" id="preset-grid">
+              ${PHONE_PRESETS.map(
+                (preset) => `
+                  <button
+                    type="button"
+                    id="${preset.domId}"
+                    class="preset-btn"
+                    data-preset="${preset.id}"
+                    aria-pressed="false"
+                  >
+                    <span class="preset-title">${preset.label}</span>
+                    <span class="preset-meta mono">${preset.meta}</span>
+                  </button>
+                `,
+              ).join('')}
+            </div>
+          </div>
+
           <div class="inspector-section">
             <div class="section-head">
               <h2 class="section-title">Output Format</h2>
@@ -758,6 +953,15 @@ function updateRuntimeChips(): void {
 function syncInspectorUI(): void {
   const spec = FORMAT_SPECS[options.format];
 
+  // Quick phone presets active highlight
+  for (const preset of PHONE_PRESETS) {
+    const btn = document.getElementById(preset.domId);
+    if (!btn) continue;
+    const isActive = preset.matches(options);
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', String(isActive));
+  }
+
   // Format buttons
   document.querySelectorAll<HTMLButtonElement>('.format-btn[data-format]').forEach((btn) => {
     const isActive = btn.dataset.format === options.format;
@@ -911,13 +1115,13 @@ function updateWorkspaceVisibility(): void {
   }
   if (heading) {
     heading.textContent = hasFiles
-      ? 'Add more images, PDFs, or drop a folder'
-      : 'Drop images, PDFs, or folders to convert locally';
+      ? 'Add more photos, images, or PDFs'
+      : 'Choose Photos or drop images & PDFs';
   }
   if (subtext) {
     subtext.innerHTML = hasFiles
-      ? 'Drop files, paste (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>), or run a 6K stress sample.'
-      : 'Paste from clipboard (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>) or pick files — big-file safe with adaptive RAM budgeting.';
+      ? 'Choose more photos, snap a picture, drop files, or paste (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>).'
+      : 'Pick directly from your phone gallery, snap a photo, paste (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>), or drop files — 100% local &amp; big-file safe.';
   }
   setVisible(formatsLine, !hasFiles);
 
@@ -995,6 +1199,7 @@ function updateBatchAndCtaState(): void {
   const doneCount = items.filter((i) => i.status === 'done' && i.storageKey).length;
 
   const batchConvertBtn = document.getElementById('batch-convert-btn') as HTMLButtonElement | null;
+  const batchShareBtn = document.getElementById('batch-share-btn') as HTMLButtonElement | null;
   const batchZipBtn = document.getElementById('batch-zip-btn') as HTMLButtonElement | null;
   const batchMergePdfBtn = document.getElementById('batch-merge-pdf-btn') as HTMLButtonElement | null;
   const batchClearBtn = document.getElementById('batch-clear-btn') as HTMLButtonElement | null;
@@ -1028,6 +1233,18 @@ function updateBatchAndCtaState(): void {
     } else {
       inspectorConvertBtn.textContent = `Re-convert ${total} ${total === 1 ? 'File' : 'Files'}`;
     }
+  }
+
+  if (batchShareBtn) {
+    const showBatchShare = supportsFileShare && doneCount > 0;
+    setVisible(batchShareBtn, showBatchShare);
+    batchShareBtn.disabled = isSharing || doneCount === 0;
+    const shareCount = Math.min(doneCount, 10);
+    batchShareBtn.textContent = isSharing
+      ? 'Opening Share…'
+      : doneCount > 1
+        ? `Share / Save (${shareCount})`
+        : 'Share / Save';
   }
 
   const zipDisabled = doneCount === 0 || isZipping;
@@ -1203,6 +1420,11 @@ function buildRowInnerHtml(item: FileItem): string {
       ${
         isDone
           ? `<button type="button" class="btn btn-ghost btn-sm" data-action="compare">${compareLabel}</button>
+             ${
+               supportsFileShare
+                 ? '<button type="button" class="btn btn-primary btn-sm" data-action="share">Share / Save</button>'
+                 : ''
+             }
              <button type="button" class="btn btn-dark btn-sm" data-action="download">Download</button>`
           : ''
       }
@@ -1525,6 +1747,85 @@ async function handleDownloadItem(item: FileItem): Promise<void> {
   triggerDownload(blob, item.outputName);
 }
 
+async function handleShareItem(item: FileItem): Promise<void> {
+  if (!item.storageKey || !item.outputName) return;
+  const blob = await outputStorage.readBlob(item.storageKey, item.outputMime ?? '');
+  if (!blob) {
+    showToast('Converted file could not be read from staging storage.');
+    return;
+  }
+
+  const file = new File([blob], item.outputName, {
+    type: item.outputMime || blob.type || 'application/octet-stream',
+  });
+
+  if (!canShareFiles([file])) {
+    triggerDownload(blob, item.outputName);
+    showToast('Direct share unsupported for this file — downloaded instead.');
+    return;
+  }
+
+  try {
+    await navigator.share({
+      files: [file],
+      title: item.outputName,
+    });
+  } catch (err) {
+    if (isAbortError(err)) return;
+    showToast(err instanceof Error ? err.message : 'Unable to share file.');
+  }
+}
+
+async function handleBatchShare(): Promise<void> {
+  if (isSharing) return;
+  const doneItems = items.filter((i) => i.status === 'done' && i.storageKey && i.outputName);
+  if (doneItems.length === 0) return;
+
+  const selected = doneItems.slice(0, 10);
+  isSharing = true;
+  updateBatchAndCtaState();
+
+  try {
+    const files: File[] = [];
+    for (const item of selected) {
+      if (!item.storageKey || !item.outputName) continue;
+      const blob = await outputStorage.readBlob(item.storageKey, item.outputMime ?? '');
+      if (blob) {
+        files.push(
+          new File([blob], item.outputName, {
+            type: item.outputMime || blob.type || 'application/octet-stream',
+          }),
+        );
+      }
+    }
+
+    if (files.length === 0) {
+      showToast('Converted files could not be read from staging storage.');
+      return;
+    }
+
+    if (!canShareFiles(files)) {
+      showToast('This browser cannot share these file types directly — use Download ZIP.');
+      return;
+    }
+
+    if (doneItems.length > 10) {
+      showToast(`Sharing first 10 of ${doneItems.length} files (use Download ZIP for all).`);
+    }
+
+    await navigator.share({
+      files,
+      title: files.length === 1 ? files[0].name : `${files.length} PixelForge files`,
+    });
+  } catch (err) {
+    if (isAbortError(err)) return;
+    showToast(err instanceof Error ? err.message : 'Unable to share files.');
+  } finally {
+    isSharing = false;
+    updateBatchAndCtaState();
+  }
+}
+
 async function handleCompareItem(item: FileItem): Promise<void> {
   if (!item.storageKey) return;
   const blob = await outputStorage.readBlob(item.storageKey, item.outputMime ?? '');
@@ -1649,6 +1950,39 @@ async function handleGenerateSample(preset: 'studio' | 'big-6k'): Promise<void> 
   }
 }
 
+function syncPresetFormControls(): void {
+  const qualityInput = document.getElementById('opt-quality') as HTMLInputElement | null;
+  if (qualityInput) qualityInput.value = String(options.quality);
+
+  const effortInput = document.getElementById('opt-effort') as HTMLInputElement | null;
+  if (effortInput) effortInput.value = String(options.effort);
+
+  const losslessInput = document.getElementById('opt-lossless') as HTMLInputElement | null;
+  if (losslessInput) losslessInput.checked = options.lossless;
+
+  const mozjpegInput = document.getElementById('opt-mozjpeg') as HTMLInputElement | null;
+  if (mozjpegInput) mozjpegInput.checked = options.useMozJpeg;
+
+  const pdfPageSelect = document.getElementById('opt-pdf-page-size') as HTMLSelectElement | null;
+  if (pdfPageSelect) pdfPageSelect.value = options.pdfPageSize;
+
+  const maxWidthInput = document.getElementById('opt-max-width') as HTMLInputElement | null;
+  if (maxWidthInput) maxWidthInput.value = String(options.maxWidth);
+
+  const maxHeightInput = document.getElementById('opt-max-height') as HTMLInputElement | null;
+  if (maxHeightInput) maxHeightInput.value = String(options.maxHeight);
+
+  const stripMetaInput = document.getElementById('opt-strip-metadata') as HTMLInputElement | null;
+  if (stripMetaInput) stripMetaInput.checked = options.stripMetadata;
+}
+
+function applyPhonePreset(preset: PhonePreset): void {
+  Object.assign(options, preset.patch);
+  syncPresetFormControls();
+  markSettingsChanged();
+  showToast(`Preset applied: ${preset.label}`);
+}
+
 function markSettingsChanged(): void {
   if (items.some((i) => i.status === 'done')) {
     settingsDirtySinceRun = true;
@@ -1660,8 +1994,18 @@ function markSettingsChanged(): void {
 
 function bindEvents(): void {
   const dropzone = document.getElementById('dropzone');
+  const photosInput = document.getElementById('photos-input') as HTMLInputElement | null;
+  const cameraInput = document.getElementById('camera-input') as HTMLInputElement | null;
   const fileInput = document.getElementById('file-input') as HTMLInputElement | null;
   const folderInput = document.getElementById('folder-input') as HTMLInputElement | null;
+
+  document.getElementById('pick-photos-btn')?.addEventListener('click', () => {
+    photosInput?.click();
+  });
+
+  document.getElementById('take-photo-btn')?.addEventListener('click', () => {
+    cameraInput?.click();
+  });
 
   document.getElementById('pick-files-btn')?.addEventListener('click', () => {
     fileInput?.click();
@@ -1669,6 +2013,20 @@ function bindEvents(): void {
 
   document.getElementById('pick-folder-btn')?.addEventListener('click', () => {
     folderInput?.click();
+  });
+
+  photosInput?.addEventListener('change', () => {
+    if (photosInput.files && photosInput.files.length > 0) {
+      void addFiles(Array.from(photosInput.files));
+      photosInput.value = '';
+    }
+  });
+
+  cameraInput?.addEventListener('change', () => {
+    if (cameraInput.files && cameraInput.files.length > 0) {
+      void addFiles(Array.from(cameraInput.files));
+      cameraInput.value = '';
+    }
   });
 
   fileInput?.addEventListener('change', () => {
@@ -1765,6 +2123,9 @@ function bindEvents(): void {
   document.getElementById('inspector-convert-btn')?.addEventListener('click', () => {
     void convertBatch();
   });
+  document.getElementById('batch-share-btn')?.addEventListener('click', () => {
+    void handleBatchShare();
+  });
   document.getElementById('batch-zip-btn')?.addEventListener('click', () => {
     void handleDownloadZip();
   });
@@ -1794,6 +2155,8 @@ function bindEvents(): void {
     const action = btn.dataset.action;
     if (action === 'download') {
       void handleDownloadItem(item);
+    } else if (action === 'share') {
+      void handleShareItem(item);
     } else if (action === 'compare') {
       void handleCompareItem(item);
     } else if (action === 'rerun') {
@@ -1806,6 +2169,13 @@ function bindEvents(): void {
       handleRemoveItem(id);
     }
   });
+
+  // Quick phone preset buttons
+  for (const preset of PHONE_PRESETS) {
+    document.getElementById(preset.domId)?.addEventListener('click', () => {
+      applyPhonePreset(preset);
+    });
+  }
 
   // Format selector buttons
   document.querySelectorAll<HTMLButtonElement>('.format-btn[data-format]').forEach((btn) => {
