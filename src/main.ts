@@ -192,6 +192,140 @@ let mergePdfProgressLabel = '';
 let isSharing = false;
 let generatingSample: 'studio' | 'big-6k' | null = null;
 
+// ---- Appearance (Dark/Light/System Theme & Liquid Glass Display) ----
+
+type ThemePreference = 'light' | 'dark' | 'system';
+type ResolvedTheme = 'light' | 'dark';
+type GlassMode = 'on' | 'off';
+
+const THEME_STORAGE_KEY = 'pixelforge-theme';
+const GLASS_STORAGE_KEY = 'pixelforge-glass';
+const THEME_COLOR_DARK = '#0b0e14';
+const THEME_COLOR_LIGHT = '#f6f5f2';
+
+const THEME_ICONS: Record<ThemePreference, string> = {
+  system:
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></svg>',
+  dark:
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" /></svg>',
+  light:
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" /></svg>',
+};
+
+const darkMediaQuery: MediaQueryList | null =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null;
+
+function readStoredTheme(): ThemePreference {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark' || saved === 'system') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors (private browsing / restricted storage)
+  }
+  return 'system';
+}
+
+function readStoredGlass(): GlassMode {
+  try {
+    const saved = window.localStorage.getItem(GLASS_STORAGE_KEY);
+    if (saved === 'off') return 'off';
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'on';
+}
+
+function persistAppearanceValue(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function resolveTheme(pref: ThemePreference): ResolvedTheme {
+  if (pref === 'dark' || pref === 'light') return pref;
+  return darkMediaQuery?.matches ? 'dark' : 'light';
+}
+
+let themePreference: ThemePreference = readStoredTheme();
+let glassMode: GlassMode = readStoredGlass();
+
+function syncAppearanceControls(): void {
+  const resolved = resolveTheme(themePreference);
+  const themeBtn = document.getElementById('theme-toggle-btn') as HTMLButtonElement | null;
+  if (themeBtn) {
+    const label =
+      themePreference === 'system' ? 'Auto' : themePreference === 'dark' ? 'Dark' : 'Light';
+    const nextHint =
+      themePreference === 'system'
+        ? `Theme: Auto (${resolved === 'dark' ? 'Dark' : 'Light'} via system) — click to switch to Dark`
+        : themePreference === 'dark'
+          ? 'Theme: Dark — click to switch to Light'
+          : 'Theme: Light — click to switch to Auto (System)';
+    themeBtn.innerHTML = `${THEME_ICONS[themePreference]}<span>${label}</span>`;
+    themeBtn.title = nextHint;
+    themeBtn.dataset.themeMode = themePreference;
+  }
+
+  const glassBtn = document.getElementById('glass-toggle-btn') as HTMLButtonElement | null;
+  if (glassBtn) {
+    const isGlassOn = glassMode === 'on';
+    glassBtn.classList.toggle('active', isGlassOn);
+    glassBtn.setAttribute('aria-pressed', String(isGlassOn));
+    glassBtn.title = isGlassOn
+      ? 'Liquid Glass display: On — click for solid studio surface'
+      : 'Liquid Glass display: Off — click to enable translucent glass';
+  }
+}
+
+function applyAppearance(): void {
+  const resolved = resolveTheme(themePreference);
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.glass = glassMode;
+
+  const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.content = resolved === 'dark' ? THEME_COLOR_DARK : THEME_COLOR_LIGHT;
+  }
+
+  syncAppearanceControls();
+}
+
+function cycleThemePreference(): void {
+  themePreference =
+    themePreference === 'system'
+      ? 'dark'
+      : themePreference === 'dark'
+        ? 'light'
+        : 'system';
+  persistAppearanceValue(THEME_STORAGE_KEY, themePreference);
+  applyAppearance();
+
+  const resolved = resolveTheme(themePreference);
+  if (themePreference === 'system') {
+    showToast(`Theme synced with system (${resolved === 'dark' ? 'Dark' : 'Light'})`, 2200);
+  } else if (themePreference === 'dark') {
+    showToast('Dark mode enabled', 2200);
+  } else {
+    showToast('Light mode enabled', 2200);
+  }
+}
+
+function toggleGlassMode(): void {
+  glassMode = glassMode === 'on' ? 'off' : 'on';
+  persistAppearanceValue(GLASS_STORAGE_KEY, glassMode);
+  applyAppearance();
+  showToast(
+    glassMode === 'on' ? 'Liquid Glass display enabled' : 'Solid studio surface enabled',
+    2400,
+  );
+}
+
 function canShareFiles(files: File[]): boolean {
   if (
     typeof navigator === 'undefined' ||
@@ -404,6 +538,27 @@ function mountApp(): void {
               </svg>
               Zero uploads · 100% local
             </span>
+            <div class="appearance-controls" role="group" aria-label="Appearance controls">
+              <button
+                type="button"
+                id="theme-toggle-btn"
+                class="appearance-btn"
+                aria-label="Switch color theme"
+              ></button>
+              <button
+                type="button"
+                id="glass-toggle-btn"
+                class="appearance-btn${glassMode === 'on' ? ' active' : ''}"
+                aria-pressed="${glassMode === 'on'}"
+                aria-label="Toggle Liquid Glass display"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
+                  <path d="M12 8.2a3.8 3.8 0 0 0-2.7 6.48" opacity="0.65" />
+                </svg>
+                <span>Glass</span>
+              </button>
+            </div>
             <button type="button" id="install-pwa-btn" class="btn btn-dark btn-sm" style="display: none;">
               Install App
             </button>
@@ -910,6 +1065,7 @@ function mountApp(): void {
   `;
 
   bindEvents();
+  applyAppearance();
   syncInspectorUI();
   updateRuntimeChips();
   updateWorkspaceVisibility();
@@ -2311,6 +2467,15 @@ function bindEvents(): void {
     updateTelemetryBar();
   });
 
+  // Appearance controls (Theme cycle + Liquid Glass toggle)
+  document.getElementById('theme-toggle-btn')?.addEventListener('click', () => {
+    cycleThemePreference();
+  });
+
+  document.getElementById('glass-toggle-btn')?.addEventListener('click', () => {
+    toggleGlassMode();
+  });
+
   // PWA Install button
   document.getElementById('install-pwa-btn')?.addEventListener('click', async () => {
     if (!deferredInstallPrompt) return;
@@ -2325,6 +2490,21 @@ function bindEvents(): void {
 }
 
 // ---- Runtime Boot ----
+
+if (darkMediaQuery) {
+  const handleSystemThemeChange = (): void => {
+    if (themePreference === 'system') {
+      applyAppearance();
+    }
+  };
+  if (typeof darkMediaQuery.addEventListener === 'function') {
+    darkMediaQuery.addEventListener('change', handleSystemThemeChange);
+  } else if (typeof darkMediaQuery.addListener === 'function') {
+    darkMediaQuery.addListener(handleSystemThemeChange);
+  }
+}
+
+applyAppearance();
 
 workerPool.onTelemetry((next) => {
   telemetry = next;

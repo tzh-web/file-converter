@@ -10,6 +10,7 @@ PixelForge converts, resizes, strips metadata from, and packages images directly
 - **No COOP/COEP headers required:** Every WASM codec (`libavif`, `libjxl`, `libwebp`, `MozJPEG`, `OxiPNG`, `libheif`) is explicitly imported as a single-threaded WASM module via Vite `?url`. Because it never relies on `SharedArrayBuffer`, PixelForge deploys cleanly to GitHub Pages, Cloudflare Pages, Netlify, or any static file server without custom HTTP response headers.
 - **Offline-capable PWA:** Configured with `vite-plugin-pwa` (Workbox) to precache the app shell and cache `.wasm` codecs (`CacheFirst`, 90-day retention) so conversions continue working completely offline after first load.
 - **Relative asset paths (`base: './'`):** Works under any subpath (such as `https://tzh-web.github.io/file-converter/`) or root domain with zero build reconfiguration.
+- **Dark Mode & Liquid Glass Display:** Supports instant Auto (System), Dark, and Light color themes paired with a toggleable translucent Liquid Glass display mode, persisted locally in `localStorage` with zero theme flash on load.
 
 ## Supported Format Matrix
 

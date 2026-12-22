@@ -150,21 +150,21 @@ export function openCompareModal(item: FileItem, outputBlob: Blob): void {
     notice.style.margin = '24px';
     notice.style.padding = '20px 22px';
     notice.style.borderRadius = '12px';
-    notice.style.background = 'rgba(255, 255, 255, 0.94)';
-    notice.style.border = '1px solid rgba(20, 22, 26, 0.12)';
+    notice.style.background = 'var(--bg-surface)';
+    notice.style.border = '1px solid var(--border-subtle)';
     notice.style.textAlign = 'center';
-    notice.style.boxShadow = '0 8px 24px rgba(20, 22, 26, 0.08)';
+    notice.style.boxShadow = 'var(--shadow-md)';
 
     const h = document.createElement('p');
     h.style.margin = '0 0 6px';
     h.style.fontWeight = '600';
-    h.style.color = '#14161a';
+    h.style.color = 'var(--text-primary)';
     h.textContent = `${outFmt} preview unavailable in browser`;
 
     const p = document.createElement('p');
     p.style.margin = '0';
     p.style.fontSize = '12.5px';
-    p.style.color = '#555b66';
+    p.style.color = 'var(--text-secondary)';
     p.textContent = `Your browser does not natively render ${outFmt} inside <img> elements. The converted file (${formatBytes(outputBlob.size)}) is complete and ready to download below.`;
 
     notice.append(h, p);
@@ -320,7 +320,7 @@ export function openCompareModal(item: FileItem, outputBlob: Blob): void {
     iframe.style.width = '100%';
     iframe.style.height = '64vh';
     iframe.style.border = 'none';
-    iframe.style.background = '#ffffff';
+    iframe.style.background = 'var(--bg-surface)';
     stage.replaceChildren(iframe);
   } else {
     renderSplitView();
@@ -383,7 +383,7 @@ export function openCompareModal(item: FileItem, outputBlob: Blob): void {
   if (splitEnabled) {
     const hintSpan = document.createElement('span');
     hintSpan.style.fontSize = '11.5px';
-    hintSpan.style.color = '#767d8a';
+    hintSpan.style.color = 'var(--text-muted)';
     hintSpan.textContent = 'Drag or ←/→ keys';
     footActions.appendChild(hintSpan);
   }

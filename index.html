@@ -16,6 +16,41 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        var theme = 'light';
+        var glass = 'on';
+        try {
+          var pref = localStorage.getItem('pixelforge-theme');
+          if (pref === 'dark' || pref === 'light') {
+            theme = pref;
+          } else if (
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches
+          ) {
+            theme = 'dark';
+          }
+          var savedGlass = localStorage.getItem('pixelforge-glass');
+          if (savedGlass === 'off') {
+            glass = 'off';
+          }
+        } catch (e) {
+          if (
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches
+          ) {
+            theme = 'dark';
+          }
+        }
+        var root = document.documentElement;
+        root.dataset.theme = theme;
+        root.dataset.glass = glass;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) {
+          meta.setAttribute('content', theme === 'dark' ? '#0b0e14' : '#f6f5f2');
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>
