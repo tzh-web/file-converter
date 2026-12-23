@@ -2,7 +2,6 @@ import './styles/main.css';
 import { registerSW } from 'virtual:pwa-register';
 import { inspectExifMetadata } from './engine/exif';
 import { formatBytes, inspectImageHeader } from './engine/formatDetect';
-import { mergeQueueToPdf } from './engine/pdfMerger';
 import { createPdfPageThumbnail, inspectPdfFile } from './engine/pdfRasterizer';
 import { generateSampleImage } from './engine/sampleGenerator';
 import { outputStorage } from './engine/storage';
@@ -17,7 +16,9 @@ import {
   type OutputFormat,
   type PdfPageSize,
   type ResizeMode,
+  type RotationDegrees,
 } from './types/converter';
+import { openBookModal } from './ui/bookModal';
 import { openCompareModal } from './ui/compareModal';
 import { isAppInstalledStandalone, openInstallModal } from './ui/installModal';
 import { createSafeThumbnail, createThumbnailFromBlob } from './ui/thumbnails';
@@ -188,10 +189,14 @@ let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
 let settingsDirtySinceRun = false;
 let isZipping = false;
 let zipProgressLabel = '';
-let isMergingPdf = false;
-let mergePdfProgressLabel = '';
 let isSharing = false;
 let generatingSample: 'studio' | 'big-6k' | null = null;
+let draggedQueueId: string | null = null;
+
+const NATURAL_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: 'base',
+});
 
 // ---- Appearance (Dark/Light/System Theme & Liquid Glass Display) ----
 
@@ -684,8 +689,8 @@ function mountApp(): void {
               <button type="button" id="batch-zip-btn" class="btn btn-dark btn-sm" disabled>
                 Download ZIP
               </button>
-              <button type="button" id="batch-merge-pdf-btn" class="btn btn-sm" style="display: none;">
-                Merge to PDF
+              <button type="button" id="batch-book-btn" class="btn btn-sm" style="display: none;">
+                Create Book / Merge
               </button>
               <button type="button" id="batch-clear-btn" class="btn btn-danger-ghost btn-sm">
                 Clear All
@@ -699,7 +704,27 @@ function mountApp(): void {
                 <span>Conversion Queue</span>
                 <span class="badge mono" id="queue-count-badge">0</span>
               </div>
-              <span class="section-hint mono" id="queue-target-summary">Target: WebP · Q82</span>
+              <div class="queue-header-right">
+                <div class="queue-sort-tools" id="queue-sort-tools" style="display: none;">
+                  <button
+                    type="button"
+                    id="queue-sort-natural-btn"
+                    class="btn btn-ghost btn-xs"
+                    title="Sort pages naturally by filename (1, 2, 10)"
+                  >
+                    Sort 1→9
+                  </button>
+                  <button
+                    type="button"
+                    id="queue-reverse-btn"
+                    class="btn btn-ghost btn-xs"
+                    title="Reverse current page order"
+                  >
+                    Reverse
+                  </button>
+                </div>
+                <span class="section-hint mono" id="queue-target-summary">Target: WebP · Q82</span>
+              </div>
             </div>
             <ul class="queue-list" id="queue-list"></ul>
           </div>
@@ -871,6 +896,7 @@ function mountApp(): void {
                 <select id="opt-pdf-page-size" class="select-input">
                   <option value="fit" ${options.pdfPageSize === 'fit' ? 'selected' : ''}>Fit to Image (Exact, No Margins)</option>
                   <option value="a4" ${options.pdfPageSize === 'a4' ? 'selected' : ''}>A4 (Auto Portrait / Landscape)</option>
+                  <option value="a5" ${options.pdfPageSize === 'a5' ? 'selected' : ''}>A5 (Auto Portrait / Landscape)</option>
                   <option value="letter" ${options.pdfPageSize === 'letter' ? 'selected' : ''}>US Letter (Auto Portrait / Landscape)</option>
                 </select>
               </div>
@@ -1054,8 +1080,8 @@ function mountApp(): void {
             <button type="button" id="inspector-zip-btn" class="btn btn-dark" disabled>
               Download All (.zip)
             </button>
-            <button type="button" id="inspector-merge-pdf-btn" class="btn" style="display: none;">
-              Merge Queue to Single PDF
+            <button type="button" id="inspector-book-btn" class="btn" style="display: none;">
+              Create Book / Merge
             </button>
           </div>
         </aside>
@@ -1252,7 +1278,15 @@ function syncInspectorUI(): void {
       : '';
     const pagePart =
       options.format === 'pdf'
-        ? ` · ${options.pdfPageSize === 'a4' ? 'A4' : options.pdfPageSize === 'letter' ? 'Letter' : 'Fit'}`
+        ? ` · ${
+            options.pdfPageSize === 'a4'
+              ? 'A4'
+              : options.pdfPageSize === 'a5'
+                ? 'A5'
+                : options.pdfPageSize === 'letter'
+                  ? 'Letter'
+                  : 'Fit'
+          }`
         : '';
     targetSummary.textContent = `Target: ${spec.label}${qPart}${pagePart}`;
   }
@@ -1358,13 +1392,18 @@ function updateBatchAndCtaState(): void {
   const batchConvertBtn = document.getElementById('batch-convert-btn') as HTMLButtonElement | null;
   const batchShareBtn = document.getElementById('batch-share-btn') as HTMLButtonElement | null;
   const batchZipBtn = document.getElementById('batch-zip-btn') as HTMLButtonElement | null;
-  const batchMergePdfBtn = document.getElementById('batch-merge-pdf-btn') as HTMLButtonElement | null;
+  const batchBookBtn = document.getElementById('batch-book-btn') as HTMLButtonElement | null;
   const batchClearBtn = document.getElementById('batch-clear-btn') as HTMLButtonElement | null;
   const inspectorConvertBtn = document.getElementById('inspector-convert-btn') as HTMLButtonElement | null;
   const inspectorZipBtn = document.getElementById('inspector-zip-btn') as HTMLButtonElement | null;
-  const inspectorMergePdfBtn = document.getElementById('inspector-merge-pdf-btn') as HTMLButtonElement | null;
+  const inspectorBookBtn = document.getElementById('inspector-book-btn') as HTMLButtonElement | null;
+  const queueSortTools = document.getElementById('queue-sort-tools');
 
   const isBusy = processingCount > 0;
+
+  if (queueSortTools) {
+    setVisible(queueSortTools, total >= 2);
+  }
 
   if (batchConvertBtn) {
     batchConvertBtn.disabled = total === 0 || isBusy;
@@ -1418,19 +1457,18 @@ function updateBatchAndCtaState(): void {
         : 'Download All (.zip)';
   }
 
-  const showMergePdf = total >= 2;
-  const mergeDisabled = total < 2 || isBusy || isMergingPdf;
-  if (batchMergePdfBtn) {
-    setVisible(batchMergePdfBtn, showMergePdf);
-    batchMergePdfBtn.disabled = mergeDisabled;
-    batchMergePdfBtn.textContent = isMergingPdf ? mergePdfProgressLabel : 'Merge to PDF';
+  const showBookStudio = total >= 1;
+  const bookDisabled = total === 0 || isBusy;
+  if (batchBookBtn) {
+    setVisible(batchBookBtn, showBookStudio);
+    batchBookBtn.disabled = bookDisabled;
+    batchBookBtn.textContent = 'Create Book / Merge';
   }
-  if (inspectorMergePdfBtn) {
-    setVisible(inspectorMergePdfBtn, showMergePdf);
-    inspectorMergePdfBtn.disabled = mergeDisabled;
-    inspectorMergePdfBtn.textContent = isMergingPdf
-      ? mergePdfProgressLabel
-      : `Merge ${total} Pages into Single PDF`;
+  if (inspectorBookBtn) {
+    setVisible(inspectorBookBtn, showBookStudio);
+    inspectorBookBtn.disabled = bookDisabled;
+    inspectorBookBtn.textContent =
+      total > 1 ? `Create Book / Merge (${total} Pages)` : 'Create Book / Merge';
   }
 
   if (batchClearBtn) {
@@ -1536,10 +1574,14 @@ function buildSavingsBadgeHtml(item: FileItem): string {
   return '<span class="badge mono">0%</span>';
 }
 
-function buildRowInnerHtml(item: FileItem): string {
+function buildRowInnerHtml(item: FileItem, index = 0, total = items.length): string {
+  const thumbStyle = item.rotation !== 0 ? ` style="transform: rotate(${item.rotation}deg)"` : '';
   const thumbHtml = item.thumbUrl
-    ? `<img src="${item.thumbUrl}" alt="${escapeHtml(item.name)}" loading="lazy" />`
+    ? `<img src="${item.thumbUrl}" alt="${escapeHtml(item.name)}" loading="lazy"${thumbStyle} />`
     : `<span class="mono">${escapeHtml(formatCode(item.detectedFormat))}</span>`;
+
+  const rotationBadgeHtml =
+    item.rotation !== 0 ? `<span class="badge badge-rotate mono">${item.rotation}°</span>` : '';
 
   const statusExtras =
     item.status === 'processing'
@@ -1558,6 +1600,8 @@ function buildRowInnerHtml(item: FileItem): string {
   const isProcessing = item.status === 'processing';
   const isDone = item.status === 'done' && Boolean(item.storageKey);
   const compareLabel = item.outputMime === 'application/pdf' ? 'Preview' : 'Compare';
+  const isFirst = index <= 0;
+  const isLast = index >= total - 1;
 
   return `
     <div class="item-thumb">${thumbHtml}</div>
@@ -1565,6 +1609,7 @@ function buildRowInnerHtml(item: FileItem): string {
       <div class="item-top">
         <span class="item-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
         <span class="badge mono">${escapeHtml(formatCode(item.detectedFormat))}</span>
+        ${rotationBadgeHtml}
         ${item.isBigFile ? '<span class="badge badge-big">Big File</span>' : ''}
         ${buildExifBadgeHtml(item)}
         ${buildSavingsBadgeHtml(item)}
@@ -1574,6 +1619,11 @@ function buildRowInnerHtml(item: FileItem): string {
       ${statusExtras}
     </div>
     <div class="item-actions">
+      <div class="item-order-controls" role="group" aria-label="Order and rotation">
+        <button type="button" class="btn btn-ghost btn-icon-sm" data-action="move-up" ${isFirst ? 'disabled' : ''} title="Move page up" aria-label="Move ${escapeHtml(item.name)} up">↑</button>
+        <button type="button" class="btn btn-ghost btn-icon-sm" data-action="move-down" ${isLast ? 'disabled' : ''} title="Move page down" aria-label="Move ${escapeHtml(item.name)} down">↓</button>
+        <button type="button" class="btn btn-ghost btn-icon-sm" data-action="rotate" ${isProcessing ? 'disabled' : ''} title="Rotate 90° clockwise" aria-label="Rotate ${escapeHtml(item.name)} 90°">↻</button>
+      </div>
       ${
         isDone
           ? `<button type="button" class="btn btn-ghost btn-sm" data-action="compare">${compareLabel}</button>
@@ -1595,20 +1645,51 @@ function buildRowInnerHtml(item: FileItem): string {
   `;
 }
 
+function syncQueueRowOrderControls(): void {
+  const rows = document.querySelectorAll<HTMLLIElement>('#queue-list li.queue-item');
+  const total = rows.length;
+  rows.forEach((li, idx) => {
+    const upBtn = li.querySelector<HTMLButtonElement>('button[data-action="move-up"]');
+    const downBtn = li.querySelector<HTMLButtonElement>('button[data-action="move-down"]');
+    if (upBtn) upBtn.disabled = idx === 0;
+    if (downBtn) downBtn.disabled = idx >= total - 1;
+  });
+}
+
+function renderQueueList(): void {
+  const list = document.getElementById('queue-list');
+  if (!list) return;
+  const fragment = document.createDocumentFragment();
+  const total = items.length;
+  items.forEach((item, idx) => {
+    const li = document.createElement('li');
+    li.className = 'queue-item';
+    li.dataset.id = item.id;
+    li.draggable = true;
+    li.innerHTML = buildRowInnerHtml(item, idx, total);
+    fragment.appendChild(li);
+  });
+  list.replaceChildren(fragment);
+}
+
 function appendQueueRow(item: FileItem): void {
   const list = document.getElementById('queue-list');
   if (!list) return;
   const li = document.createElement('li');
   li.className = 'queue-item';
   li.dataset.id = item.id;
-  li.innerHTML = buildRowInnerHtml(item);
+  li.draggable = true;
+  const idx = items.indexOf(item);
+  li.innerHTML = buildRowInnerHtml(item, idx >= 0 ? idx : items.length - 1, items.length);
   list.appendChild(li);
+  syncQueueRowOrderControls();
 }
 
 function updateQueueRow(item: FileItem): void {
   const li = document.querySelector<HTMLLIElement>(`#queue-list li[data-id="${item.id}"]`);
   if (!li) return;
-  li.innerHTML = buildRowInnerHtml(item);
+  const idx = items.indexOf(item);
+  li.innerHTML = buildRowInnerHtml(item, idx >= 0 ? idx : 0, items.length);
 }
 
 function patchQueueRowProgress(item: FileItem): void {
@@ -1620,7 +1701,8 @@ function patchQueueRowProgress(item: FileItem): void {
     fill.style.width = `${Math.max(2, Math.min(100, item.progress))}%`;
     stageEl.textContent = `${item.stage} · ${Math.round(item.progress)}%`;
   } else {
-    li.innerHTML = buildRowInnerHtml(item);
+    const idx = items.indexOf(item);
+    li.innerHTML = buildRowInnerHtml(item, idx >= 0 ? idx : 0, items.length);
   }
 }
 
@@ -1633,7 +1715,52 @@ function patchQueueRowThumb(item: FileItem): void {
   img.src = item.thumbUrl;
   img.alt = item.name;
   img.loading = 'lazy';
+  if (item.rotation !== 0) {
+    img.style.transform = `rotate(${item.rotation}deg)`;
+  }
   thumbBox.replaceChildren(img);
+}
+
+// ---- Queue Ordering & Rotation ----
+
+function reorderQueueItem(fromIdx: number, toIdx: number): void {
+  if (
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= items.length ||
+    toIdx >= items.length ||
+    fromIdx === toIdx
+  ) {
+    return;
+  }
+  const [moved] = items.splice(fromIdx, 1);
+  items.splice(toIdx, 0, moved);
+  renderQueueList();
+}
+
+function rotateQueueItem(id: string): void {
+  const item = items.find((i) => i.id === id);
+  if (!item || item.status === 'processing') return;
+  item.rotation = ((item.rotation + 90) % 360) as RotationDegrees;
+  if (item.status === 'done') {
+    settingsDirtySinceRun = true;
+  }
+  updateQueueRow(item);
+  updateBatchAndCtaState();
+}
+
+function sortQueueNatural(): void {
+  if (items.length < 2) return;
+  items.sort((a, b) => NATURAL_COLLATOR.compare(a.name, b.name));
+  renderQueueList();
+  showToast('Sorted queue naturally (1→9).', 2000);
+}
+
+function reverseQueueOrder(): void {
+  if (items.length < 2) return;
+  items.reverse();
+  renderQueueList();
+  showToast('Reversed queue order.', 2000);
 }
 
 // ---- Core Workflows ----
@@ -1680,6 +1807,7 @@ async function addFiles(rawFiles: File[]): Promise<void> {
             detectedFormat: 'pdf',
             width: estPxW,
             height: estPxH,
+            rotation: 0,
             exif: { hasExif: false },
             status: 'queued',
             stage: 'Queued',
@@ -1739,6 +1867,7 @@ async function addFiles(rawFiles: File[]): Promise<void> {
       detectedFormat: header.format,
       width: header.width,
       height: header.height,
+      rotation: 0,
       exif,
       status: 'queued',
       stage: 'Queued',
@@ -2008,6 +2137,7 @@ function handleRemoveItem(id: string): void {
 
   const li = document.querySelector(`#queue-list li[data-id="${id}"]`);
   li?.remove();
+  syncQueueRowOrderControls();
   updateWorkspaceVisibility();
 }
 
@@ -2054,36 +2184,23 @@ async function handleDownloadZip(): Promise<void> {
   }
 }
 
-async function handleMergePdf(): Promise<void> {
-  if (isMergingPdf || items.length < 2) return;
-
-  const snapshot = [...items];
-  const runOptions: ConversionOptions = {
-    ...options,
-    icoSizes: [...options.icoSizes],
-  };
-
-  isMergingPdf = true;
-  mergePdfProgressLabel = `Merging 0/${snapshot.length}…`;
-  updateBatchAndCtaState();
-
-  try {
-    const pdfBlob = await mergeQueueToPdf(snapshot, runOptions, (completed, total) => {
-      mergePdfProgressLabel = `Merging ${completed}/${total}…`;
-      updateBatchAndCtaState();
-    });
-    const stamp = new Date().toISOString().slice(0, 10);
-    triggerDownload(pdfBlob, `pixelforge-merged-${stamp}.pdf`);
-    showToast(
-      `Merged ${snapshot.length} pages into PDF (${formatBytes(pdfBlob.size)}).`,
-    );
-  } catch (err) {
-    showToast(err instanceof Error ? err.message : 'PDF merge failed.');
-  } finally {
-    isMergingPdf = false;
-    mergePdfProgressLabel = '';
-    updateBatchAndCtaState();
-  }
+function handleOpenBookStudio(): void {
+  if (items.length === 0) return;
+  openBookModal({
+    getItems: () => items,
+    onReorder: (fromIdx, toIdx) => reorderQueueItem(fromIdx, toIdx),
+    onRotate: (id) => rotateQueueItem(id),
+    onRemove: (id) => handleRemoveItem(id),
+    onSortNatural: () => sortQueueNatural(),
+    onReverse: () => reverseQueueOrder(),
+    workerPool,
+    conversionOptions: {
+      ...options,
+      icoSizes: [...options.icoSizes],
+    },
+    supportsFileShare,
+    onToast: (msg) => showToast(msg),
+  });
 }
 
 async function handleGenerateSample(preset: 'studio' | 'big-6k'): Promise<void> {
@@ -2211,15 +2328,18 @@ function bindEvents(): void {
   // Drag-and-drop on dropzone + prevent accidental browser file navigation on window
   let dragDepth = 0;
   dropzone?.addEventListener('dragenter', (e) => {
+    if (draggedQueueId) return;
     e.preventDefault();
     dragDepth++;
     dropzone.classList.add('drag-active');
   });
   dropzone?.addEventListener('dragover', (e) => {
+    if (draggedQueueId) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
   });
   dropzone?.addEventListener('dragleave', (e) => {
+    if (draggedQueueId) return;
     e.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) {
@@ -2227,6 +2347,7 @@ function bindEvents(): void {
     }
   });
   dropzone?.addEventListener('drop', (e) => {
+    if (draggedQueueId) return;
     e.preventDefault();
     dragDepth = 0;
     dropzone.classList.remove('drag-active');
@@ -2235,9 +2356,11 @@ function bindEvents(): void {
   });
 
   window.addEventListener('dragover', (e) => {
+    if (draggedQueueId) return;
     e.preventDefault();
   });
   window.addEventListener('drop', (e) => {
+    if (draggedQueueId) return;
     if (dropzone && e.target instanceof Node && dropzone.contains(e.target)) return;
     e.preventDefault();
     if (!e.dataTransfer) return;
@@ -2289,28 +2412,44 @@ function bindEvents(): void {
   document.getElementById('inspector-zip-btn')?.addEventListener('click', () => {
     void handleDownloadZip();
   });
-  document.getElementById('batch-merge-pdf-btn')?.addEventListener('click', () => {
-    void handleMergePdf();
+  document.getElementById('batch-book-btn')?.addEventListener('click', () => {
+    handleOpenBookStudio();
   });
-  document.getElementById('inspector-merge-pdf-btn')?.addEventListener('click', () => {
-    void handleMergePdf();
+  document.getElementById('inspector-book-btn')?.addEventListener('click', () => {
+    handleOpenBookStudio();
   });
   document.getElementById('batch-clear-btn')?.addEventListener('click', () => {
     handleClearAll();
   });
 
-  // Delegated queue row actions
-  document.getElementById('queue-list')?.addEventListener('click', (e) => {
+  // Queue header sort tools
+  document.getElementById('queue-sort-natural-btn')?.addEventListener('click', () => {
+    sortQueueNatural();
+  });
+  document.getElementById('queue-reverse-btn')?.addEventListener('click', () => {
+    reverseQueueOrder();
+  });
+
+  // Delegated queue row actions + desktop HTML5 drag-and-drop reordering
+  const queueList = document.getElementById('queue-list');
+  queueList?.addEventListener('click', (e) => {
     const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-action]');
     if (!btn) return;
     const li = btn.closest<HTMLLIElement>('li.queue-item');
     const id = li?.dataset.id;
     if (!id) return;
-    const item = items.find((i) => i.id === id);
-    if (!item) return;
+    const idx = items.findIndex((i) => i.id === id);
+    if (idx === -1) return;
+    const item = items[idx];
 
     const action = btn.dataset.action;
-    if (action === 'download') {
+    if (action === 'move-up') {
+      if (idx > 0) reorderQueueItem(idx, idx - 1);
+    } else if (action === 'move-down') {
+      if (idx < items.length - 1) reorderQueueItem(idx, idx + 1);
+    } else if (action === 'rotate') {
+      rotateQueueItem(id);
+    } else if (action === 'download') {
       void handleDownloadItem(item);
     } else if (action === 'share') {
       void handleShareItem(item);
@@ -2325,6 +2464,72 @@ function bindEvents(): void {
     } else if (action === 'remove') {
       handleRemoveItem(id);
     }
+  });
+
+  const clearQueueDragClasses = (): void => {
+    queueList?.querySelectorAll<HTMLLIElement>('li.queue-item.drag-over, li.queue-item.dragging').forEach((row) => {
+      row.classList.remove('drag-over', 'dragging');
+    });
+  };
+
+  queueList?.addEventListener('dragstart', (e) => {
+    const target = e.target as HTMLElement | null;
+    const li = target?.closest<HTMLLIElement>('li.queue-item');
+    const id = li?.dataset.id;
+    if (!li || !id) return;
+    draggedQueueId = id;
+    li.classList.add('dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', id);
+    }
+  });
+
+  queueList?.addEventListener('dragover', (e) => {
+    if (!draggedQueueId) return;
+    const li = (e.target as HTMLElement | null)?.closest<HTMLLIElement>('li.queue-item');
+    if (!li) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    queueList.querySelectorAll<HTMLLIElement>('li.queue-item.drag-over').forEach((row) => {
+      if (row !== li) row.classList.remove('drag-over');
+    });
+    if (li.dataset.id !== draggedQueueId) {
+      li.classList.add('drag-over');
+    }
+  });
+
+  queueList?.addEventListener('dragleave', (e) => {
+    if (!draggedQueueId) return;
+    const li = (e.target as HTMLElement | null)?.closest<HTMLLIElement>('li.queue-item');
+    if (!li) return;
+    const related = e.relatedTarget as Node | null;
+    if (!related || !li.contains(related)) {
+      li.classList.remove('drag-over');
+    }
+  });
+
+  queueList?.addEventListener('drop', (e) => {
+    if (!draggedQueueId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const li = (e.target as HTMLElement | null)?.closest<HTMLLIElement>('li.queue-item');
+    const targetId = li?.dataset.id;
+    const fromId = draggedQueueId;
+    draggedQueueId = null;
+    clearQueueDragClasses();
+    if (!targetId || targetId === fromId) return;
+    const fromIdx = items.findIndex((i) => i.id === fromId);
+    const toIdx = items.findIndex((i) => i.id === targetId);
+    if (fromIdx !== -1 && toIdx !== -1) {
+      reorderQueueItem(fromIdx, toIdx);
+    }
+  });
+
+  queueList?.addEventListener('dragend', () => {
+    draggedQueueId = null;
+    clearQueueDragClasses();
   });
 
   // Quick phone preset buttons

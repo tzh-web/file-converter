@@ -29,7 +29,17 @@ PixelForge converts, resizes, strips metadata from, and packages images directly
 | **SVG** | `.svg` | Yes | Yes | Vector rasterizer (in) / Embedded ViewBox wrapper (out) | No | Yes | Yes |
 | **PDF** | `.pdf` | Yes | Yes | `pdfjs-dist` multi-page rasterizer (in) / Pure TS PDF 1.4 encoder & batch merger (out) | Yes | Yes | No (matte fill) |
 
-Additional processing controls include direct mobile **Choose Photos** (`accept="image/*"`) and **Take Photo** (`capture="environment"`) intake, one-tap **Quick Phone Presets** (`Phone Share JPG`, `Compact WebP`, `High-Res JPG`, `Scan → A4 PDF`), native **Share / Save** via Web Share API Level 2 (single and batch up to 10 files), flexible resizing (`original`, `fit`, `exact`, `percent` with `contain`, `cover`, or `stretch`), customizable matte background compositing for non-alpha targets, PDF page size presets (`Fit to Image`, `A4`, `US Letter`), configurable PDF input render DPI (`150` / `200` / `300 DPI`), one-click **Merge Queue to Single PDF**, and header-slice EXIF/metadata inspection & stripping (with optional JPEG EXIF preservation).
+Additional processing controls include direct mobile **Choose Photos** (`accept="image/*"`) and **Take Photo** (`capture="environment"`) intake, one-tap **Quick Phone Presets** (`Phone Share JPG`, `Compact WebP`, `High-Res JPG`, `Scan → A4 PDF`), native **Share / Save** via Web Share API Level 2 (single and batch up to 10 files), flexible resizing (`original`, `fit`, `exact`, `percent` with `contain`, `cover`, or `stretch`), customizable matte background compositing for non-alpha targets, PDF page size presets (`Fit to Image`, `A4`, `A5`, `US Letter`), configurable PDF input render DPI (`150` / `200` / `300 DPI`), queue reordering (**Drag & Drop**, **Move Up/Down**, **Natural Sort 1→9**, **Reverse**) with per-page `90°` rotation, and header-slice EXIF/metadata inspection & stripping (with optional JPEG EXIF preservation).
+
+## Book & Merge Studio
+
+Compile ordered photos, scans, or PDF pages (including unconverted `.heic`, `.tiff`, `.jxl`, `.svg`, and `.pdf` inputs) into a single book or stitched image—100% locally with zero backend servers:
+
+- **PDF Book (`.pdf`):** Supports `A4`, `A5`, `US Letter`, or `Fit to Image`, **Single Page** or **2-Up Spread**, **LTR** or **RTL** reading direction, First-Photo Cover or Unicode-safe generated **Title Page**, margin presets (`None`, `Tight`, `Classic`, `Wide`), paper tints (`White`, `Warm Cream`, `Obsidian`), centered vector page numbers, lossless FlateDecode option, and PDF `/Info` + `/ViewerPreferences` metadata.
+- **EPUB 3.0 E-Book (`.epub`):** Standards-compliant fixed-layout EPUB 3.0 archive (uncompressed first-entry `mimetype`, `META-INF/container.xml`, `OEBPS/content.opf`, `nav.xhtml`, `toc.ncx`, per-page XHTML) ready for Apple Books, Kindle, Google Play Books, and Kobo.
+- **CBZ Comic / Manga Archive (`.cbz`):** Zero-recompression ordered image archive (`JPEG`, `WebP`, or `PNG`) with embedded `ComicInfo.xml` metadata (Title, Writer, PageCount, RTL Manga flag, FrontCover tag).
+- **Stitched Long Image (`.webp` / `.jpg` / `.png`):** Combines images into a continuous **Vertical Strip**, **Horizontal Strip**, **2-Column Grid**, or **3-Column Grid** with dimension matching, configurable gap and canvas background, and automatic browser canvas safety clamping (`16,384 px` / `~80 MP`).
+- **Interactive Book Reader Preview:** Flip through Cover/Title Page, Single or 2-Up Spreads, paper tint, margins, rotation, LTR/RTL order, and page numbers via buttons, keyboard arrows, touch swipe, or the page scrubber—and reorder or rotate pages live in sync with the main queue before downloading or sharing.
 
 ## Big-File Architecture
 

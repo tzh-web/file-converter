@@ -20,7 +20,23 @@ export type ResizeMode = 'original' | 'fit' | 'exact' | 'percent';
 
 export type FitStrategy = 'contain' | 'cover' | 'stretch';
 
-export type PdfPageSize = 'fit' | 'a4' | 'letter';
+export type RotationDegrees = 0 | 90 | 180 | 270;
+
+export type PdfPageSize = 'fit' | 'a4' | 'a5' | 'letter';
+
+export type BookFormat = 'pdf' | 'epub' | 'cbz' | 'stitch';
+
+export type BookLayout = 'single' | 'spread-2up';
+
+export type BookDirection = 'ltr' | 'rtl';
+
+export type BookCoverMode = 'first-image' | 'title-page' | 'none';
+
+export type BookMarginPreset = 'none' | 'tight' | 'classic' | 'wide';
+
+export type BookPaperColor = '#ffffff' | '#faf6ee' | '#11141a';
+
+export type StitchDirection = 'vertical' | 'horizontal' | 'grid-2' | 'grid-3';
 
 export interface FormatSpec {
   id: OutputFormat;
@@ -166,7 +182,7 @@ export const FORMAT_SPECS: Record<OutputFormat, FormatSpec> = {
     supportsAlpha: false,
     category: 'extended',
     engineLabel: 'PDF 1.4 Engine',
-    hint: 'Print-ready document (Fit / A4 / Letter)',
+    hint: 'Print-ready document (Fit / A4 / A5 / Letter)',
   },
 };
 
@@ -226,6 +242,7 @@ export interface FileItem {
   isBigFile: boolean;
   pdfPage?: number;
   pdfTotalPages?: number;
+  rotation: RotationDegrees;
 }
 
 export interface EngineSettings {
@@ -243,6 +260,7 @@ export interface WorkerConvertRequest {
   preDecodedRgba?: ArrayBuffer;
   preDecodedWidth?: number;
   preDecodedHeight?: number;
+  rotation?: RotationDegrees;
   options: ConversionOptions;
 }
 
@@ -278,3 +296,43 @@ export type WorkerResponseMessage =
   | WorkerProgressMessage
   | WorkerResultMessage
   | WorkerErrorMessage;
+
+export interface BookOptions {
+  format: BookFormat;
+  title: string;
+  author: string;
+  pageSize: PdfPageSize;
+  layout: BookLayout;
+  direction: BookDirection;
+  coverMode: BookCoverMode;
+  margin: BookMarginPreset;
+  showPageNumbers: boolean;
+  paperColor: BookPaperColor;
+  quality: number;
+  lossless: boolean;
+  maxPageEdge: number;
+  imageFormat: 'jpeg' | 'webp' | 'png';
+  stitchDirection: StitchDirection;
+  stitchMatchSize: boolean;
+  stitchGap: number;
+  stitchBackground: string;
+}
+
+export interface PreparedBookPage {
+  bytes: Uint8Array;
+  mime: 'image/jpeg' | 'image/png' | 'image/webp';
+  ext: 'jpg' | 'png' | 'webp';
+  width: number;
+  height: number;
+  isCover: boolean;
+  label: string;
+  rgbBytes?: Uint8Array;
+}
+
+export interface BookBuildResult {
+  blob: Blob;
+  fileName: string;
+  mime: string;
+  pageCount: number;
+  warning?: string;
+}

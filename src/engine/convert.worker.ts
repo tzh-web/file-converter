@@ -4,6 +4,7 @@ import {
   FORMAT_SPECS,
   type ConversionOptions,
   type InputFormat,
+  type RotationDegrees,
   type WorkerConvertRequest,
   type WorkerResponseMessage,
 } from '../types/converter';
@@ -280,6 +281,7 @@ async function renderToCanvas(
   geom: DrawGeometry,
   fillMatte: boolean,
   matteColor: string,
+  rotation: RotationDegrees = 0,
 ): Promise<OffscreenCanvas> {
   const canvas = new OffscreenCanvas(geom.targetWidth, geom.targetHeight);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -293,43 +295,73 @@ async function renderToCanvas(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  let drawSource: ImageBitmap | OffscreenCanvas;
+  let rawSource: ImageBitmap | OffscreenCanvas;
   let tempBitmap: ImageBitmap | null = null;
   let tempCanvas: OffscreenCanvas | null = null;
+  let rotatedCanvas: OffscreenCanvas | null = null;
 
-  if (surface.bitmap) {
-    drawSource = surface.bitmap;
-  } else if (surface.imageData) {
-    try {
-      tempBitmap = await createImageBitmap(surface.imageData);
-      drawSource = tempBitmap;
-    } catch {
-      tempCanvas = new OffscreenCanvas(surface.width, surface.height);
-      const tctx = tempCanvas.getContext('2d');
-      if (!tctx) throw new Error('Failed to create staging canvas.');
-      tctx.putImageData(surface.imageData, 0, 0);
-      drawSource = tempCanvas;
+  try {
+    if (surface.bitmap) {
+      rawSource = surface.bitmap;
+    } else if (surface.imageData) {
+      try {
+        tempBitmap = await createImageBitmap(surface.imageData);
+        rawSource = tempBitmap;
+      } catch {
+        tempCanvas = new OffscreenCanvas(surface.width, surface.height);
+        const tctx = tempCanvas.getContext('2d');
+        if (!tctx) throw new Error('Failed to create staging canvas.');
+        tctx.putImageData(surface.imageData, 0, 0);
+        rawSource = tempCanvas;
+      }
+    } else {
+      throw new Error('Decoded image contains no pixel surface.');
     }
-  } else {
-    throw new Error('Decoded image contains no pixel surface.');
-  }
 
-  ctx.drawImage(
-    drawSource,
-    geom.sx,
-    geom.sy,
-    geom.sw,
-    geom.sh,
-    geom.dx,
-    geom.dy,
-    geom.dw,
-    geom.dh,
-  );
+    let drawSource: ImageBitmap | OffscreenCanvas = rawSource;
 
-  if (tempBitmap) tempBitmap.close();
-  if (tempCanvas) {
-    tempCanvas.width = 0;
-    tempCanvas.height = 0;
+    if (rotation === 90 || rotation === 180 || rotation === 270) {
+      const rotW = rotation === 90 || rotation === 270 ? surface.height : surface.width;
+      const rotH = rotation === 90 || rotation === 270 ? surface.width : surface.height;
+      rotatedCanvas = new OffscreenCanvas(rotW, rotH);
+      const rctx = rotatedCanvas.getContext('2d');
+      if (!rctx) throw new Error('Failed to create rotated staging canvas.');
+      rctx.imageSmoothingEnabled = false;
+      if (rotation === 90) {
+        rctx.translate(rotW, 0);
+        rctx.rotate(Math.PI / 2);
+      } else if (rotation === 180) {
+        rctx.translate(rotW, rotH);
+        rctx.rotate(Math.PI);
+      } else {
+        rctx.translate(0, rotH);
+        rctx.rotate(-Math.PI / 2);
+      }
+      rctx.drawImage(rawSource, 0, 0);
+      drawSource = rotatedCanvas;
+    }
+
+    ctx.drawImage(
+      drawSource,
+      geom.sx,
+      geom.sy,
+      geom.sw,
+      geom.sh,
+      geom.dx,
+      geom.dy,
+      geom.dw,
+      geom.dh,
+    );
+  } finally {
+    if (tempBitmap) tempBitmap.close();
+    if (tempCanvas) {
+      tempCanvas.width = 0;
+      tempCanvas.height = 0;
+    }
+    if (rotatedCanvas) {
+      rotatedCanvas.width = 0;
+      rotatedCanvas.height = 0;
+    }
   }
 
   return canvas;
@@ -374,10 +406,12 @@ async function handleConvert(req: WorkerConvertRequest): Promise<void> {
   const startTime = performance.now();
   const { jobId, options, inputFormat } = req;
   const spec = FORMAT_SPECS[options.format];
+  const rotation: RotationDegrees = req.rotation ?? 0;
 
   // Preserve EXIF segment before buffer is consumed if JPEG -> JPEG and user disabled stripping
+  // Skip preserving stale EXIF orientation tag when user explicitly rotated pixels
   let preservedExif: Uint8Array | null = null;
-  if (!options.stripMetadata && inputFormat === 'jpeg' && options.format === 'jpeg') {
+  if (!options.stripMetadata && rotation === 0 && inputFormat === 'jpeg' && options.format === 'jpeg') {
     preservedExif = extractJpegExifSegment(req.buffer);
   }
 
@@ -386,9 +420,12 @@ async function handleConvert(req: WorkerConvertRequest): Promise<void> {
 
   const sourceWidth = surface.width;
   const sourceHeight = surface.height;
+  const isQuarterTurn = rotation === 90 || rotation === 270;
+  const effectiveWidth = isQuarterTurn ? sourceHeight : sourceWidth;
+  const effectiveHeight = isQuarterTurn ? sourceWidth : sourceHeight;
 
   postProgress(jobId, 'Resizing & compositing', 42);
-  const geom = computeGeometry(sourceWidth, sourceHeight, options);
+  const geom = computeGeometry(effectiveWidth, effectiveHeight, options);
   const needsOpaqueMatte = !spec.supportsAlpha || (options.resizeMode === 'exact' && options.fitStrategy === 'contain' && !spec.supportsAlpha);
 
   const canvas = await renderToCanvas(
@@ -396,6 +433,7 @@ async function handleConvert(req: WorkerConvertRequest): Promise<void> {
     geom,
     needsOpaqueMatte,
     options.matteColor,
+    rotation,
   );
 
   // Immediately free source bitmap to keep peak big-file RAM minimal
@@ -558,9 +596,11 @@ async function handleConvert(req: WorkerConvertRequest): Promise<void> {
         const pageLabel =
           options.pdfPageSize === 'a4'
             ? 'A4'
-            : options.pdfPageSize === 'letter'
-              ? 'Letter'
-              : 'Fit';
+            : options.pdfPageSize === 'a5'
+              ? 'A5'
+              : options.pdfPageSize === 'letter'
+                ? 'Letter'
+                : 'Fit';
         if (options.lossless) {
           const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
           const imgData = ctx.getImageData(0, 0, geom.targetWidth, geom.targetHeight);

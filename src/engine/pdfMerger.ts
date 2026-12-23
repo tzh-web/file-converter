@@ -1,4 +1,4 @@
-import type { ConversionOptions, FileItem } from '../types/converter';
+import type { ConversionOptions, FileItem, RotationDegrees } from '../types/converter';
 import { parseHexColor } from './binaryCodecs';
 import { encodeMultiPagePdf, rgbaToRgbBytes, type PdfImagePage } from './pdfCodec';
 import { rasterizePdfPage } from './pdfRasterizer';
@@ -8,6 +8,7 @@ import { rasterizeSvgFile } from './svgRasterizer';
 /**
  * Merges multiple images (or PDF pages) from the queue into a single multi-page PDF document
  * completely client-side, streaming one page at a time to keep RAM usage bounded.
+ * Kept backwards-compatible alongside the full Book & Merge Studio (`bookBuilder.ts`).
  */
 export async function mergeQueueToPdf(
   items: FileItem[],
@@ -32,13 +33,52 @@ export async function mergeQueueToPdf(
   return new Blob([pdfBuffer], { type: 'application/pdf' });
 }
 
+function drawRotatedToCanvas(
+  canvas: HTMLCanvasElement,
+  source: CanvasImageSource,
+  srcW: number,
+  srcH: number,
+  rotation: RotationDegrees,
+  matteColor: string,
+): { width: number; height: number } {
+  const isQuarter = rotation === 90 || rotation === 270;
+  const width = isQuarter ? srcH : srcW;
+  const height = isQuarter ? srcW : srcH;
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Canvas 2D context unavailable.');
+
+  ctx.fillStyle = matteColor;
+  ctx.fillRect(0, 0, width, height);
+
+  ctx.save();
+  if (rotation === 90) {
+    ctx.translate(width, 0);
+    ctx.rotate(Math.PI / 2);
+  } else if (rotation === 180) {
+    ctx.translate(width, height);
+    ctx.rotate(Math.PI);
+  } else if (rotation === 270) {
+    ctx.translate(0, height);
+    ctx.rotate(-Math.PI / 2);
+  }
+  ctx.drawImage(source, 0, 0, srcW, srcH);
+  ctx.restore();
+
+  return { width, height };
+}
+
 async function preparePageForPdf(
   item: FileItem,
   options: ConversionOptions,
   matteRgb: [number, number, number],
 ): Promise<PdfImagePage> {
-  // Fast path: if already converted to a JPEG and not requesting lossless, embed JPEG bytes directly!
+  const rotation: RotationDegrees = item.rotation ?? 0;
+
+  // Fast path: if already converted to a JPEG, unrotated, and not requesting lossless, embed JPEG bytes directly
   if (
+    rotation === 0 &&
     !options.lossless &&
     item.status === 'done' &&
     item.storageKey &&
@@ -57,9 +97,10 @@ async function preparePageForPdf(
     }
   }
 
-  // Otherwise decode to canvas (using converted raster output if available and raster, else source)
+  // Otherwise decode to canvas (using converted raster output if unrotated and raster, else source)
   let sourceBlob: Blob | null = null;
   if (
+    rotation === 0 &&
     item.status === 'done' &&
     item.storageKey &&
     item.outputMime &&
@@ -79,15 +120,18 @@ async function preparePageForPdf(
   try {
     if (sourceBlob) {
       const bitmap = await createImageBitmap(sourceBlob, { imageOrientation: 'from-image' });
-      width = bitmap.width;
-      height = bitmap.height;
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-      ctx.fillStyle = options.matteColor;
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(bitmap, 0, 0);
-      bitmap.close();
+      try {
+        ({ width, height } = drawRotatedToCanvas(
+          canvas,
+          bitmap,
+          bitmap.width,
+          bitmap.height,
+          rotation,
+          options.matteColor,
+        ));
+      } finally {
+        bitmap.close();
+      }
     } else if (item.detectedFormat === 'pdf') {
       const raster = await rasterizePdfPage(
         item.file,
@@ -95,44 +139,64 @@ async function preparePageForPdf(
         options.pdfDpi,
         options.matteColor,
       );
-      width = raster.width;
-      height = raster.height;
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(raster.rgba), width, height), 0, 0);
+      const tmp = document.createElement('canvas');
+      tmp.width = raster.width;
+      tmp.height = raster.height;
+      try {
+        tmp.getContext('2d')!.putImageData(
+          new ImageData(new Uint8ClampedArray(raster.rgba), raster.width, raster.height),
+          0,
+          0,
+        );
+        ({ width, height } = drawRotatedToCanvas(
+          canvas,
+          tmp,
+          raster.width,
+          raster.height,
+          rotation,
+          options.matteColor,
+        ));
+      } finally {
+        tmp.width = 0;
+        tmp.height = 0;
+      }
     } else if (item.detectedFormat === 'svg') {
       const raster = await rasterizeSvgFile(item.file, options);
-      width = raster.width;
-      height = raster.height;
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-      ctx.fillStyle = options.matteColor;
-      ctx.fillRect(0, 0, width, height);
       const tmp = document.createElement('canvas');
-      tmp.width = width;
-      tmp.height = height;
-      tmp.getContext('2d')!.putImageData(
-        new ImageData(new Uint8ClampedArray(raster.rgba), width, height),
-        0,
-        0,
-      );
-      ctx.drawImage(tmp, 0, 0);
-      tmp.width = 0;
-      tmp.height = 0;
+      tmp.width = raster.width;
+      tmp.height = raster.height;
+      try {
+        tmp.getContext('2d')!.putImageData(
+          new ImageData(new Uint8ClampedArray(raster.rgba), raster.width, raster.height),
+          0,
+          0,
+        );
+        ({ width, height } = drawRotatedToCanvas(
+          canvas,
+          tmp,
+          raster.width,
+          raster.height,
+          rotation,
+          options.matteColor,
+        ));
+      } finally {
+        tmp.width = 0;
+        tmp.height = 0;
+      }
     } else {
-      // Try native browser decode on source file
       const bitmap = await createImageBitmap(item.file, { imageOrientation: 'from-image' });
-      width = bitmap.width;
-      height = bitmap.height;
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-      ctx.fillStyle = options.matteColor;
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(bitmap, 0, 0);
-      bitmap.close();
+      try {
+        ({ width, height } = drawRotatedToCanvas(
+          canvas,
+          bitmap,
+          bitmap.width,
+          bitmap.height,
+          rotation,
+          options.matteColor,
+        ));
+      } finally {
+        bitmap.close();
+      }
     }
 
     if (options.lossless) {

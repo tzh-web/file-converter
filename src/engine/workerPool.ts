@@ -277,6 +277,7 @@ export class ConversionWorkerPool {
         preDecodedRgba,
         preDecodedWidth,
         preDecodedHeight,
+        rotation: job.item.rotation,
         options: job.options,
       };
 
