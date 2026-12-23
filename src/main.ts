@@ -19,6 +19,7 @@ import {
   type ResizeMode,
 } from './types/converter';
 import { openCompareModal } from './ui/compareModal';
+import { isAppInstalledStandalone, openInstallModal } from './ui/installModal';
 import { createSafeThumbnail, createThumbnailFromBlob } from './ui/thumbnails';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -1102,7 +1103,7 @@ function updateRuntimeChips(): void {
   }
 
   if (installBtn) {
-    setVisible(installBtn, deferredInstallPrompt !== null);
+    setVisible(installBtn, !isAppInstalledStandalone());
   }
 }
 
@@ -2478,7 +2479,10 @@ function bindEvents(): void {
 
   // PWA Install button
   document.getElementById('install-pwa-btn')?.addEventListener('click', async () => {
-    if (!deferredInstallPrompt) return;
+    if (!deferredInstallPrompt) {
+      openInstallModal(() => showToast('Link copied — open in Safari or Chrome to install.'));
+      return;
+    }
     await deferredInstallPrompt.prompt();
     const { outcome } = await deferredInstallPrompt.userChoice;
     deferredInstallPrompt = null;
