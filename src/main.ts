@@ -235,6 +235,25 @@ const desktopMediaQuery: MediaQueryList | null =
     ? window.matchMedia('(min-width: 641px)')
     : null;
 
+const reducedMotionMediaQuery: MediaQueryList | null =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
+
+const HAPTIC_TAP_SELECTOR =
+  '.btn:not(:disabled), .preset-btn:not(:disabled), .format-btn:not(:disabled), .appearance-btn:not(:disabled), .topbar-menu-btn:not(:disabled), .guide-tab:not(:disabled), .book-format-tab:not(:disabled), .popover-item:not(:disabled), .accordion-summary, .inspector-accordion-summary';
+
+function triggerHaptic(pattern: number | number[] = 10): void {
+  if (reducedMotionMediaQuery?.matches) return;
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate(pattern);
+    } catch {
+      // Ignore vibrate errors on restricted or unsupported browsers
+    }
+  }
+}
+
 function readStoredTheme(): ThemePreference {
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
@@ -701,6 +720,13 @@ function mountApp(): void {
 
   root.innerHTML = `
     <div class="app-shell">
+      <div class="glass-backdrop" aria-hidden="true">
+        <span class="glass-orb glass-orb-blue"></span>
+        <span class="glass-orb glass-orb-mint"></span>
+        <span class="glass-orb glass-orb-coral"></span>
+        <span class="glass-orb glass-orb-amber"></span>
+      </div>
+
       <header class="topbar">
         <div class="topbar-inner">
           <button type="button" class="brand brand-btn" id="brand-home-btn" aria-label="PixelForge Converter">
@@ -755,7 +781,7 @@ function mountApp(): void {
               <button
                 type="button"
                 id="install-pwa-btn"
-                class="btn btn-dark btn-sm"
+                class="btn btn-mint btn-sm"
                 ${isInstalled ? 'style="display: none;"' : ''}
               >
                 Install App
@@ -893,7 +919,7 @@ function mountApp(): void {
                 </svg>
                 Choose Photos
               </button>
-              <button type="button" id="take-photo-btn" class="btn btn-dark">
+              <button type="button" id="take-photo-btn" class="btn btn-coral">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z" />
                   <circle cx="12" cy="13" r="3" />
@@ -937,13 +963,13 @@ function mountApp(): void {
               <button type="button" id="batch-convert-btn" class="btn btn-primary btn-sm">
                 Convert All
               </button>
-              <button type="button" id="batch-share-btn" class="btn btn-sm" style="display: none;">
+              <button type="button" id="batch-share-btn" class="btn btn-mint btn-sm" style="display: none;">
                 Share / Save
               </button>
               <button type="button" id="batch-zip-btn" class="btn btn-dark btn-sm" disabled>
                 Download ZIP
               </button>
-              <button type="button" id="batch-book-btn" class="btn btn-sm" style="display: none;">
+              <button type="button" id="batch-book-btn" class="btn btn-mint btn-sm" style="display: none;">
                 Create Book / Merge
               </button>
               <button type="button" id="batch-clear-btn" class="btn btn-danger-ghost btn-sm">
@@ -1321,7 +1347,7 @@ function mountApp(): void {
             <button type="button" id="inspector-zip-btn" class="btn btn-dark" disabled>
               Download All (.zip)
             </button>
-            <button type="button" id="inspector-book-btn" class="btn" style="display: none;">
+            <button type="button" id="inspector-book-btn" class="btn btn-mint" style="display: none;">
               Create Book / Merge
             </button>
           </div>
@@ -1843,10 +1869,10 @@ function buildRowInnerHtml(item: FileItem, index = 0, total = items.length): str
           ? `<button type="button" class="btn btn-ghost btn-sm" data-action="compare">${compareLabel}</button>
              ${
                supportsFileShare
-                 ? '<button type="button" class="btn btn-primary btn-sm" data-action="share">Share / Save</button>'
+                 ? '<button type="button" class="btn btn-mint btn-sm" data-action="share">Share / Save</button>'
                  : ''
              }
-             <button type="button" class="btn btn-dark btn-sm" data-action="download">Download</button>`
+             <button type="button" class="btn ${supportsFileShare ? 'btn-dark' : 'btn-mint'} btn-sm" data-action="download">Download</button>`
           : ''
       }
       <button type="button" class="btn btn-ghost btn-sm" data-action="rerun" ${isProcessing ? 'disabled' : ''}>
@@ -1933,6 +1959,40 @@ function patchQueueRowThumb(item: FileItem): void {
     img.style.transform = `rotate(${item.rotation}deg)`;
   }
   thumbBox.replaceChildren(img);
+}
+
+const completionPulseTimers = new Map<string, number>();
+
+function clearCompletionPulse(id?: string): void {
+  if (id !== undefined) {
+    const timer = completionPulseTimers.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      completionPulseTimers.delete(id);
+    }
+    return;
+  }
+  for (const timer of completionPulseTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  completionPulseTimers.clear();
+}
+
+function pulseQueueRowCompleted(id: string): void {
+  clearCompletionPulse(id);
+  const li = document.querySelector<HTMLLIElement>(`#queue-list li.queue-item[data-id="${id}"]`);
+  if (!li) return;
+  li.classList.remove('just-completed');
+  void li.offsetWidth;
+  li.classList.add('just-completed');
+  const timer = window.setTimeout(() => {
+    completionPulseTimers.delete(id);
+    const currentLi = document.querySelector<HTMLLIElement>(
+      `#queue-list li.queue-item[data-id="${id}"]`,
+    );
+    currentLi?.classList.remove('just-completed');
+  }, 900);
+  completionPulseTimers.set(id, timer);
 }
 
 // ---- Queue Ordering & Rotation ----
@@ -2177,6 +2237,8 @@ async function convertSingleItem(item: FileItem, runOptions: ConversionOptions):
       item.isBigFile || result.sourceWidth * result.sourceHeight > 20_000_000;
 
     updateQueueRow(item);
+    pulseQueueRowCompleted(item.id);
+    triggerHaptic([12, 35, 16]);
     updateTelemetryBar();
     updateBatchAndCtaState();
 
@@ -2341,6 +2403,7 @@ function handleRemoveItem(id: string): void {
   if (idx === -1) return;
   const [removed] = items.splice(idx, 1);
 
+  clearCompletionPulse(id);
   workerPool.cancelQueued(id);
   if (removed.thumbUrl) {
     URL.revokeObjectURL(removed.thumbUrl);
@@ -2356,6 +2419,7 @@ function handleRemoveItem(id: string): void {
 }
 
 function handleClearAll(): void {
+  clearCompletionPulse();
   workerPool.cancelQueued();
   for (const item of items) {
     if (item.thumbUrl) {
@@ -2414,6 +2478,7 @@ function handleOpenBookStudio(): void {
     },
     supportsFileShare,
     onToast: (msg) => showToast(msg),
+    onHaptic: (pattern) => triggerHaptic(pattern),
   });
 }
 
@@ -2993,6 +3058,13 @@ function bindEvents(): void {
   });
 
   document.addEventListener('pointerdown', (e) => {
+    if (e.button <= 0 && e.target instanceof Element) {
+      const interactive = e.target.closest<HTMLElement>(HAPTIC_TAP_SELECTOR);
+      if (interactive && !('disabled' in interactive && (interactive as HTMLButtonElement).disabled)) {
+        triggerHaptic(10);
+      }
+    }
+
     if (!mobileMenuOpen || !mobilePopover || !mobileMenuBtn) return;
     const target = e.target as Node | null;
     if (target && !mobilePopover.contains(target) && !mobileMenuBtn.contains(target)) {

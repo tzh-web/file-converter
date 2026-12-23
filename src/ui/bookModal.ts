@@ -28,6 +28,7 @@ export interface OpenBookModalParams {
   conversionOptions: ConversionOptions;
   supportsFileShare: boolean;
   onToast: (msg: string) => void;
+  onHaptic?: (pattern?: number | number[]) => void;
 }
 
 interface PreviewPage {
@@ -611,7 +612,7 @@ export function openBookModal(params: OpenBookModalParams): void {
         </div>
       </div>
       <div class="book-foot-actions">
-        <button type="button" id="book-share-btn" class="btn btn-sm" style="display: none;">
+        <button type="button" id="book-share-btn" class="btn btn-mint" style="display: none;">
           Share / Save
         </button>
         <button type="button" id="book-export-btn" class="btn btn-primary">
@@ -1195,12 +1196,14 @@ export function openBookModal(params: OpenBookModalParams): void {
     const result = lastBuiltResult ?? (await runBuild());
     if (!result || closed) return;
     triggerDownload(result.blob, result.fileName);
+    params.onHaptic?.([12, 35, 16]);
     params.onToast(`Downloaded ${result.fileName} (${formatBytes(result.blob.size)}).`);
   };
 
   const handleShare = async (): Promise<void> => {
     const result = lastBuiltResult ?? (await runBuild());
     if (!result || closed) return;
+    params.onHaptic?.([12, 35, 16]);
 
     const file = new File([result.blob], result.fileName, {
       type: result.mime || result.blob.type || 'application/octet-stream',

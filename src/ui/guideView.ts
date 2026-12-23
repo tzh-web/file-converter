@@ -385,7 +385,7 @@ export function mountGuideView(
           <button
             type="button"
             id="guide-native-install-btn"
-            class="btn btn-primary btn-sm"
+            class="btn btn-mint btn-sm"
             style="display: none;"
           >
             Install PixelForge Now
@@ -468,7 +468,7 @@ export function mountGuideView(
           <button type="button" id="sample-hd-btn" class="btn btn-primary">
             Try HD Studio Sample
           </button>
-          <button type="button" id="sample-6k-btn" class="btn btn-dark">
+          <button type="button" id="sample-6k-btn" class="btn btn-coral">
             6K Big-File Test (22 MP)
           </button>
         </div>
