@@ -6,12 +6,126 @@
 
 let activeCloseInstallModal: (() => void) | null = null;
 
+export type InstallPlatformId = 'ios-safari' | 'android' | 'desktop' | 'in-app';
+
+export interface PlatformInstallCard {
+  id: InstallPlatformId;
+  badge: string;
+  title: string;
+  subtitle: string;
+  steps: string[];
+  note?: string;
+}
+
 interface InstallGuide {
   badge: string;
   title: string;
   subtitle: string;
   steps: string[];
   note?: string;
+}
+
+const FALLBACK_APP_URL = 'https://tzh-web.github.io/file-converter/';
+
+export function getCleanAppUrl(): string {
+  if (typeof window === 'undefined') return FALLBACK_APP_URL;
+  const { origin, pathname } = window.location;
+  if (!origin || origin === 'null') return FALLBACK_APP_URL;
+  return `${origin}${pathname}`;
+}
+
+export function detectInstallPlatform(): InstallPlatformId {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const isInApp =
+    /FBAN|FBAV|Instagram|Line\/|WhatsApp|Telegram|TikTok|Snapchat|MicroMessenger/i.test(ua);
+  if (isInApp) return 'in-app';
+
+  const isIos =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (typeof navigator !== 'undefined' &&
+      navigator.platform === 'MacIntel' &&
+      navigator.maxTouchPoints > 1);
+  if (isIos) return 'ios-safari';
+
+  if (/Android/i.test(ua)) return 'android';
+  return 'desktop';
+}
+
+export function getPlatformInstallCards(): PlatformInstallCard[] {
+  return [
+    {
+      id: 'ios-safari',
+      badge: 'iPhone / iPad · Safari',
+      title: 'Add to Home Screen in Safari',
+      subtitle: 'Opens full-screen and works offline like a native app.',
+      steps: [
+        'Tap the Share button (square with up arrow ↑) in Safari.',
+        'Scroll down and tap “Add to Home Screen”.',
+        'Tap “Add” in the top-right corner.',
+      ],
+      note: 'Apple only allows installing web apps from Safari. If you opened this link in Chrome or another iOS browser, copy the link and open it in Safari.',
+    },
+    {
+      id: 'android',
+      badge: 'Android · Chrome / Edge',
+      title: 'Install directly from your browser',
+      subtitle: 'No Play Store needed — installs locally and works offline.',
+      steps: [
+        'Tap the ⋮ menu button in the top-right corner of Chrome or Edge.',
+        'Tap “Install app” or “Add to Home screen”.',
+        'Confirm “Install” to add PixelForge to your home screen.',
+      ],
+      note: 'If you don’t see “Install app”, make sure you opened PixelForge in Chrome or Edge.',
+    },
+    {
+      id: 'desktop',
+      badge: 'Desktop · Chrome / Edge / Safari',
+      title: 'Run in a standalone desktop window',
+      subtitle: 'Keeps working offline with zero server uploads.',
+      steps: [
+        'In Chrome, Edge, or Brave, click the Install icon on the right side of the address bar.',
+        'Or open the browser menu (⋮) → “Cast, save, and share” / “Apps” → “Install PixelForge”.',
+        'In Safari on Mac, click File → “Add to Dock…”.',
+      ],
+    },
+    {
+      id: 'in-app',
+      badge: 'In-App Browsers',
+      title: 'WhatsApp, Instagram, Telegram & TikTok',
+      subtitle: 'Built-in app browsers hide the install option.',
+      steps: [
+        'Tap “Copy Link” above (or tap the ⋯ / Share menu at the top right).',
+        'Open Safari (iPhone/iPad) or Chrome / Edge (Android) and paste the link.',
+        'Use Share → “Add to Home Screen” (Safari) or ⋮ → “Install app” (Chrome/Edge).',
+      ],
+    },
+  ];
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy execCommand fallback
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const input = document.createElement('input');
+    input.value = text;
+    input.setAttribute('readonly', '');
+    input.style.position = 'fixed';
+    input.style.opacity = '0';
+    document.body.appendChild(input);
+    input.select();
+    const ok = document.execCommand('copy');
+    input.remove();
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 function detectInstallGuide(): InstallGuide {
@@ -115,7 +229,7 @@ export function openInstallModal(onCopied?: () => void): void {
   }
 
   const guide = detectInstallGuide();
-  const appUrl = typeof window !== 'undefined' ? window.location.href : 'https://tzh-web.github.io/file-converter/';
+  const appUrl = getCleanAppUrl();
   const prevOverflow = document.body.style.overflow;
   document.body.style.overflow = 'hidden';
 
@@ -222,20 +336,8 @@ export function openInstallModal(onCopied?: () => void): void {
   copyBtn.textContent = 'Copy Link';
 
   copyBtn.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(appUrl);
-      copyBtn.textContent = 'Copied!';
-      onCopied?.();
-      window.setTimeout(() => {
-        if (copyBtn.isConnected) copyBtn.textContent = 'Copy Link';
-      }, 2000);
-    } catch {
-      const input = document.createElement('input');
-      input.value = appUrl;
-      document.body.appendChild(input);
-      input.select();
-      document.execCommand('copy');
-      input.remove();
+    const copied = await copyTextToClipboard(appUrl);
+    if (copied) {
       copyBtn.textContent = 'Copied!';
       onCopied?.();
       window.setTimeout(() => {

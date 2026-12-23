@@ -20,6 +20,7 @@ import {
 } from './types/converter';
 import { openBookModal } from './ui/bookModal';
 import { openCompareModal } from './ui/compareModal';
+import { mountGuideView, type GuideTab, type GuideViewController } from './ui/guideView';
 import { isAppInstalledStandalone, openInstallModal } from './ui/installModal';
 import { createSafeThumbnail, createThumbnailFromBlob } from './ui/thumbnails';
 
@@ -184,6 +185,7 @@ let telemetry: PoolTelemetry = {
 
 let offlineReady = false;
 let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+let storageChecked = false;
 let opfsReady = false;
 let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
 let settingsDirtySinceRun = false;
@@ -192,6 +194,11 @@ let zipProgressLabel = '';
 let isSharing = false;
 let generatingSample: 'studio' | 'big-6k' | null = null;
 let draggedQueueId: string | null = null;
+
+type AppRoute = { view: 'converter' } | { view: 'guide'; tab: GuideTab };
+let currentRoute: AppRoute = { view: 'converter' };
+let guideController: GuideViewController | null = null;
+let mobileMenuOpen = false;
 
 const NATURAL_COLLATOR = new Intl.Collator(undefined, {
   numeric: true,
@@ -221,6 +228,11 @@ const THEME_ICONS: Record<ThemePreference, string> = {
 const darkMediaQuery: MediaQueryList | null =
   typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null;
+
+const desktopMediaQuery: MediaQueryList | null =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(min-width: 641px)')
     : null;
 
 function readStoredTheme(): ThemePreference {
@@ -263,29 +275,45 @@ let glassMode: GlassMode = readStoredGlass();
 
 function syncAppearanceControls(): void {
   const resolved = resolveTheme(themePreference);
+  const label =
+    themePreference === 'system' ? 'Auto' : themePreference === 'dark' ? 'Dark' : 'Light';
+  const nextHint =
+    themePreference === 'system'
+      ? `Theme: Auto (${resolved === 'dark' ? 'Dark' : 'Light'} via system) — click to switch to Dark`
+      : themePreference === 'dark'
+        ? 'Theme: Dark — click to switch to Light'
+        : 'Theme: Light — click to switch to Auto (System)';
+
   const themeBtn = document.getElementById('theme-toggle-btn') as HTMLButtonElement | null;
   if (themeBtn) {
-    const label =
-      themePreference === 'system' ? 'Auto' : themePreference === 'dark' ? 'Dark' : 'Light';
-    const nextHint =
-      themePreference === 'system'
-        ? `Theme: Auto (${resolved === 'dark' ? 'Dark' : 'Light'} via system) — click to switch to Dark`
-        : themePreference === 'dark'
-          ? 'Theme: Dark — click to switch to Light'
-          : 'Theme: Light — click to switch to Auto (System)';
     themeBtn.innerHTML = `${THEME_ICONS[themePreference]}<span>${label}</span>`;
     themeBtn.title = nextHint;
     themeBtn.dataset.themeMode = themePreference;
   }
 
+  const isGlassOn = glassMode === 'on';
   const glassBtn = document.getElementById('glass-toggle-btn') as HTMLButtonElement | null;
   if (glassBtn) {
-    const isGlassOn = glassMode === 'on';
     glassBtn.classList.toggle('active', isGlassOn);
     glassBtn.setAttribute('aria-pressed', String(isGlassOn));
     glassBtn.title = isGlassOn
       ? 'Liquid Glass display: On — click for solid studio surface'
       : 'Liquid Glass display: Off — click to enable translucent glass';
+  }
+
+  const mobileThemeIcon = document.getElementById('mobile-theme-icon');
+  const mobileThemeVal = document.getElementById('mobile-theme-val');
+  const mobileThemeBtn = document.getElementById('mobile-theme-btn');
+  if (mobileThemeIcon) mobileThemeIcon.innerHTML = THEME_ICONS[themePreference];
+  if (mobileThemeVal) mobileThemeVal.textContent = label;
+  if (mobileThemeBtn) mobileThemeBtn.setAttribute('aria-label', `Theme: ${label}`);
+
+  const mobileGlassVal = document.getElementById('mobile-glass-val');
+  const mobileGlassBtn = document.getElementById('mobile-glass-btn');
+  if (mobileGlassVal) mobileGlassVal.textContent = isGlassOn ? 'On' : 'Off';
+  if (mobileGlassBtn) {
+    mobileGlassBtn.classList.toggle('active', isGlassOn);
+    mobileGlassBtn.setAttribute('aria-label', `Liquid Glass: ${isGlassOn ? 'On' : 'Off'}`);
   }
 }
 
@@ -436,15 +464,176 @@ function showToast(message: string, durationMs = 3200): void {
 function getFormatCaptionNote(format: OutputFormat): string {
   switch (format) {
     case 'tiff':
-      return 'Archival uncompressed RGBA TIFF via UTIF2 — no quality loss.';
+      return 'Uncompressed RGBA · Lossless';
     case 'gif':
-      return 'Quantized 256-color palette with alpha support via gifenc.';
+      return '256-color palette · 1-bit Alpha';
     case 'bmp':
-      return 'Uncompressed 24-bit Windows bitmap composited over matte color.';
+      return '24-bit uncompressed · Matte fill';
     case 'svg':
-      return 'Self-contained SVG document wrapping an embedded PNG raster viewBox.';
+      return 'Embedded PNG viewBox wrapper';
     default:
       return '';
+  }
+}
+
+function formatSpecTags(format: OutputFormat): string {
+  const spec = FORMAT_SPECS[format];
+  const tags: string[] = [];
+  if (spec.supportsQuality && spec.supportsLossless) tags.push('Lossy / Lossless');
+  else if (spec.supportsLossless) tags.push('Lossless');
+  else if (spec.supportsQuality) tags.push('Lossy');
+  else tags.push('Indexed');
+  tags.push(spec.supportsAlpha ? 'Alpha' : 'Opaque');
+  return tags.join(' · ');
+}
+
+function formatResizeSummary(hasPdfInQueue: boolean): string {
+  let base: string;
+  if (options.resizeMode === 'original') {
+    base = 'Original';
+  } else if (options.resizeMode === 'fit') {
+    base = `Fit ${options.maxWidth}×${options.maxHeight}`;
+  } else if (options.resizeMode === 'exact') {
+    base = `${options.maxWidth}×${options.maxHeight} ${options.fitStrategy}`;
+  } else {
+    base = `${options.scalePercent}%`;
+  }
+  return hasPdfInQueue ? `${base} · ${options.pdfDpi} DPI` : base;
+}
+
+function formatEngineSummary(): string {
+  const privacy = options.stripMetadata ? 'EXIF Strip' : 'EXIF Keep';
+  const workers = `${engineSettings.maxWorkers}W`;
+  const mem =
+    engineSettings.memoryBudgetMB >= 1024
+      ? `${engineSettings.memoryBudgetMB / 1024} GB`
+      : `${engineSettings.memoryBudgetMB} MB`;
+  return `${privacy} · ${workers} · ${mem}`;
+}
+
+// ---- URL Hash Routing & Mobile Popover ----
+
+function parseHashRoute(rawHash: string): AppRoute {
+  const cleaned = rawHash.replace(/^#\/?/, '').replace(/\/+$/, '').trim().toLowerCase();
+  if (!cleaned) return { view: 'converter' };
+  if (cleaned === 'guide' || cleaned === 'guide/overview' || cleaned === 'guide/how-it-works') {
+    return { view: 'guide', tab: 'overview' };
+  }
+  if (cleaned === 'guide/formats') {
+    return { view: 'guide', tab: 'formats' };
+  }
+  if (cleaned === 'guide/install') {
+    return { view: 'guide', tab: 'install' };
+  }
+  if (cleaned === 'guide/engine') {
+    return { view: 'guide', tab: 'engine' };
+  }
+  if (cleaned.startsWith('guide/')) {
+    return { view: 'guide', tab: 'overview' };
+  }
+  return { view: 'converter' };
+}
+
+function routeToHash(route: AppRoute): string {
+  if (route.view === 'converter') return '';
+  if (route.tab === 'overview') return '#guide';
+  return `#guide/${route.tab}`;
+}
+
+function setMobileMenuOpen(open: boolean, opts?: { restoreFocus?: boolean }): void {
+  mobileMenuOpen = open;
+  const popover = document.getElementById('mobile-nav-popover');
+  const menuBtn = document.getElementById('mobile-menu-btn') as HTMLButtonElement | null;
+  if (popover) popover.hidden = !open;
+  if (menuBtn) {
+    menuBtn.setAttribute('aria-expanded', String(open));
+    menuBtn.classList.toggle('active', open);
+  }
+  if (!open && opts?.restoreFocus && menuBtn) {
+    menuBtn.focus();
+  }
+}
+
+function syncGuideRuntime(): void {
+  guideController?.syncRuntime({
+    isOnline,
+    offlineReady,
+    storageChecked,
+    opfsReady,
+    telemetry,
+    hardwareCores: HARDWARE_CORES,
+    canNativeInstall: deferredInstallPrompt !== null,
+    isInstalledStandalone: isAppInstalledStandalone(),
+    generatingSample,
+  });
+}
+
+function applyRoute(route: AppRoute): void {
+  const viewChanged = currentRoute.view !== route.view;
+  currentRoute = route;
+  setMobileMenuOpen(false);
+
+  const converterView = document.getElementById('converter-view');
+  const guideViewEl = document.getElementById('guide-view');
+  const isGuide = route.view === 'guide';
+
+  if (converterView) converterView.hidden = isGuide;
+  if (guideViewEl) guideViewEl.hidden = !isGuide;
+
+  const desktopGuideBtn = document.getElementById('guide-toggle-btn');
+  if (desktopGuideBtn) {
+    desktopGuideBtn.classList.toggle('active', isGuide);
+    if (isGuide) desktopGuideBtn.setAttribute('aria-current', 'page');
+    else desktopGuideBtn.removeAttribute('aria-current');
+  }
+
+  const mobileGuideBtn = document.getElementById('mobile-guide-btn');
+  if (mobileGuideBtn) {
+    mobileGuideBtn.classList.toggle('active', isGuide);
+  }
+
+  if (route.view === 'guide') {
+    guideController?.setActiveTab(route.tab);
+    syncGuideRuntime();
+  }
+
+  if (viewChanged) {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+}
+
+function navigateTo(route: AppRoute, opts?: { replace?: boolean }): void {
+  const targetHash = routeToHash(route);
+  if (targetHash === '') {
+    if (window.location.hash !== '') {
+      const cleanUrl = window.location.pathname + window.location.search;
+      if (opts?.replace) {
+        window.history.replaceState(null, '', cleanUrl);
+      } else {
+        window.history.pushState(null, '', cleanUrl);
+      }
+    }
+  } else if (window.location.hash !== targetHash) {
+    if (opts?.replace) {
+      window.history.replaceState(null, '', targetHash);
+    } else {
+      window.history.pushState(null, '', targetHash);
+    }
+  }
+  applyRoute(route);
+}
+
+async function handleInstallAction(): Promise<void> {
+  if (!deferredInstallPrompt) {
+    openInstallModal(() => showToast('Link copied — open in Safari or Chrome to install.'));
+    return;
+  }
+  await deferredInstallPrompt.prompt();
+  const { outcome } = await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt = null;
+  updateRuntimeChips();
+  if (outcome === 'accepted') {
+    showToast('PixelForge installed as a standalone local app.');
   }
 }
 
@@ -508,11 +697,13 @@ function mountApp(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
+  const isInstalled = isAppInstalledStandalone();
+
   root.innerHTML = `
     <div class="app-shell">
       <header class="topbar">
         <div class="topbar-inner">
-          <div class="brand">
+          <button type="button" class="brand brand-btn" id="brand-home-btn" aria-label="PixelForge Converter">
             <div class="brand-mark" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="3" width="18" height="18" rx="4" />
@@ -520,59 +711,137 @@ function mountApp(): void {
                 <circle cx="15.5" cy="15.5" r="2.5" fill="currentColor" stroke="none" />
               </svg>
             </div>
-            <div class="brand-title-group">
-              <h1 class="brand-title">PixelForge</h1>
-              <span class="brand-sub">Client-Side Big-File Image Converter</span>
-            </div>
-          </div>
+            <h1 class="brand-title">PixelForge</h1>
+          </button>
 
-          <div class="runtime-strip" aria-label="Runtime status">
-            <span class="stat-chip" id="runtime-online-chip">
-              <span class="status-dot" id="runtime-status-dot"></span>
-              <span id="runtime-status-text">Online</span>
-            </span>
-            <span class="stat-chip mono" id="runtime-workers-chip">
-              Workers <strong id="runtime-workers-val">0/${engineSettings.maxWorkers}</strong>
-            </span>
-            <span class="stat-chip" id="runtime-storage-chip">
-              <strong id="runtime-storage-val">Checking storage…</strong>
-            </span>
-            <span class="stat-chip">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="3" y="11" width="18" height="11" rx="2" />
-                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-              </svg>
-              Zero uploads · 100% local
-            </span>
-            <div class="appearance-controls" role="group" aria-label="Appearance controls">
+          <nav class="topbar-nav" aria-label="App navigation">
+            <div class="topbar-desktop-actions">
               <button
                 type="button"
-                id="theme-toggle-btn"
-                class="appearance-btn"
-                aria-label="Switch color theme"
-              ></button>
-              <button
-                type="button"
-                id="glass-toggle-btn"
-                class="appearance-btn${glassMode === 'on' ? ' active' : ''}"
-                aria-pressed="${glassMode === 'on'}"
-                aria-label="Toggle Liquid Glass display"
+                id="guide-toggle-btn"
+                class="btn btn-ghost btn-sm topbar-guide-btn"
+                aria-label="How It Works guide"
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
-                  <path d="M12 8.2a3.8 3.8 0 0 0-2.7 6.48" opacity="0.65" />
+                  <circle cx="12" cy="12" r="10" />
+                  <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+                  <path d="M12 17h.01" />
                 </svg>
-                <span>Glass</span>
+                <span>How It Works</span>
+              </button>
+
+              <div class="appearance-controls" role="group" aria-label="Appearance controls">
+                <button
+                  type="button"
+                  id="theme-toggle-btn"
+                  class="appearance-btn"
+                  aria-label="Switch color theme"
+                ></button>
+                <button
+                  type="button"
+                  id="glass-toggle-btn"
+                  class="appearance-btn${glassMode === 'on' ? ' active' : ''}"
+                  aria-pressed="${glassMode === 'on'}"
+                  aria-label="Toggle Liquid Glass display"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
+                    <path d="M12 8.2a3.8 3.8 0 0 0-2.7 6.48" opacity="0.65" />
+                  </svg>
+                  <span>Glass</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                id="install-pwa-btn"
+                class="btn btn-dark btn-sm"
+                ${isInstalled ? 'style="display: none;"' : ''}
+              >
+                Install App
               </button>
             </div>
-            <button type="button" id="install-pwa-btn" class="btn btn-dark btn-sm" style="display: none;">
-              Install App
-            </button>
-          </div>
+
+            <div class="topbar-menu-wrap">
+              <button
+                type="button"
+                id="mobile-menu-btn"
+                class="btn btn-sm topbar-menu-btn"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-controls="mobile-nav-popover"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="4" y1="7" x2="20" y2="7" />
+                  <line x1="4" y1="12" x2="20" y2="12" />
+                  <line x1="4" y1="17" x2="20" y2="17" />
+                </svg>
+                <span>Menu</span>
+              </button>
+
+              <div
+                id="mobile-nav-popover"
+                class="topbar-popover"
+                role="menu"
+                aria-label="Quick menu"
+                hidden
+              >
+                <button type="button" id="mobile-theme-btn" class="popover-item" role="menuitem">
+                  <span class="popover-item-left">
+                    <span id="mobile-theme-icon" aria-hidden="true"></span>
+                    <span>Theme</span>
+                  </span>
+                  <span class="popover-item-value" id="mobile-theme-val">Auto</span>
+                </button>
+
+                <button type="button" id="mobile-glass-btn" class="popover-item" role="menuitem">
+                  <span class="popover-item-left">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
+                      <path d="M12 8.2a3.8 3.8 0 0 0-2.7 6.48" opacity="0.65" />
+                    </svg>
+                    <span>Liquid Glass</span>
+                  </span>
+                  <span class="popover-item-value" id="mobile-glass-val">${glassMode === 'on' ? 'On' : 'Off'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  id="mobile-install-btn"
+                  class="popover-item"
+                  role="menuitem"
+                  ${isInstalled ? 'style="display: none;"' : ''}
+                >
+                  <span class="popover-item-left">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
+                    <span>Install App</span>
+                  </span>
+                </button>
+
+                <div class="popover-divider" role="separator"></div>
+
+                <button type="button" id="mobile-guide-btn" class="popover-item" role="menuitem">
+                  <span class="popover-item-left">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="10" />
+                      <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+                      <path d="M12 17h.01" />
+                    </svg>
+                    <span>How It Works</span>
+                  </span>
+                  <span class="popover-item-value">Guide</span>
+                </button>
+              </div>
+            </div>
+          </nav>
         </div>
       </header>
 
-      <main class="workbench">
+      <main class="workbench" id="converter-view">
         <section class="main-column" aria-label="Image workspace">
           <div class="dropzone" id="dropzone">
             <input
@@ -612,15 +881,7 @@ function mountApp(): void {
                   <path d="m21 15-5-5L5 21" />
                 </svg>
               </div>
-              <div>
-                <h2 id="dropzone-heading">Choose Photos or drop images &amp; PDFs</h2>
-                <p id="dropzone-subtext">
-                  Pick directly from your phone gallery, snap a photo, paste (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>), or drop files — 100% local &amp; big-file safe.
-                </p>
-                <div class="dropzone-formats mono" id="dropzone-formats">
-                  PNG · JPEG · WebP · AVIF · JPEG XL · HEIC · TIFF · GIF · BMP · ICO · SVG · PDF
-                </div>
-              </div>
+              <h2 id="dropzone-heading">Add photos, images, or PDFs</h2>
             </div>
 
             <div class="dropzone-actions">
@@ -645,12 +906,6 @@ function mountApp(): void {
               <button type="button" id="pick-folder-btn" class="btn btn-ghost">
                 Folder
               </button>
-              <button type="button" id="sample-hd-btn" class="btn btn-ghost">
-                Try HD Studio Sample
-              </button>
-              <button type="button" id="sample-6k-btn" class="btn btn-ghost">
-                6K Big-File Test (22 MP)
-              </button>
             </div>
           </div>
 
@@ -668,15 +923,14 @@ function mountApp(): void {
                 <span class="telemetry-label">Net Savings</span>
                 <span class="telemetry-value mono savings" id="tel-savings">0%</span>
               </div>
-              <div class="memory-meter">
-                <div class="telemetry-item">
-                  <span class="telemetry-label" id="tel-ram-label">RAM Budget</span>
-                  <span class="telemetry-value mono" id="tel-ram-value">0 / ${engineSettings.memoryBudgetMB} MB</span>
-                </div>
-                <div class="memory-track" aria-hidden="true">
-                  <div class="memory-fill" id="tel-ram-fill" style="width: 0%;"></div>
-                </div>
-              </div>
+              <span
+                class="ram-throttled-pill"
+                id="tel-ram-throttled-pill"
+                style="display: none;"
+                role="status"
+              >
+                RAM Throttled
+              </span>
             </div>
 
             <div class="batch-actions">
@@ -728,34 +982,13 @@ function mountApp(): void {
             </div>
             <ul class="queue-list" id="queue-list"></ul>
           </div>
-
-          <section class="arch-note" aria-label="Architecture highlights">
-            <div class="arch-pillar">
-              <h3>Single-Threaded WASM Worker Pool</h3>
-              <p>
-                Runs independent WebAssembly codecs across parallel Web Workers for multi-core speed with zero SharedArrayBuffer or COOP/COEP header requirements — works directly on GitHub Pages.
-              </p>
-            </div>
-            <div class="arch-pillar">
-              <h3>Big-File Memory Budget + OPFS Staging</h3>
-              <p>
-                Estimates uncompressed pixel working RAM per image, automatically throttles concurrency on 20–100+ MP files, and stages converted outputs to Origin Private File System off the JS heap.
-              </p>
-            </div>
-            <div class="arch-pillar">
-              <h3>Zero-Server Offline PWA</h3>
-              <p>
-                Every decode, PDF page render, resize, EXIF strip, and streaming ZIP archive executes strictly in your browser. Installable as a standalone app with cached codecs for offline conversion.
-              </p>
-            </div>
-          </section>
         </section>
 
         <aside class="inspector" aria-label="Conversion settings">
           <div class="inspector-section" id="phone-presets-section">
             <div class="section-head">
               <h2 class="section-title">Quick Phone Presets</h2>
-              <span class="section-hint">One-tap setup</span>
+              <span class="section-hint">1-tap</span>
             </div>
             <div class="preset-grid" id="preset-grid">
               ${PHONE_PRESETS.map(
@@ -817,14 +1050,13 @@ function mountApp(): void {
 
             <div class="format-caption" id="format-caption">
               <strong id="format-engine-label">${FORMAT_SPECS[options.format].engineLabel}</strong>
-              <span id="format-hint-label">${FORMAT_SPECS[options.format].hint}</span>
+              <span class="mono" id="format-hint-label">${formatSpecTags(options.format)}</span>
             </div>
           </div>
 
           <div class="inspector-section" id="compression-section">
             <div class="section-head">
               <h2 class="section-title">Quality &amp; Compression</h2>
-              <span class="section-hint" id="compression-hint">Codec tuning</span>
             </div>
 
             <div class="control-row" id="quality-row">
@@ -858,10 +1090,7 @@ function mountApp(): void {
             </div>
 
             <div class="toggle-row" id="lossless-row">
-              <div class="toggle-text">
-                <label class="toggle-title" for="opt-lossless">Lossless Encoding</label>
-                <span class="toggle-desc">Exact bit-for-bit pixel preservation</span>
-              </div>
+              <label class="toggle-title" for="opt-lossless">Lossless Encoding</label>
               <label class="switch">
                 <input type="checkbox" id="opt-lossless" ${options.lossless ? 'checked' : ''} />
                 <span class="switch-track"></span>
@@ -869,10 +1098,7 @@ function mountApp(): void {
             </div>
 
             <div class="toggle-row" id="mozjpeg-row" style="display: none;">
-              <div class="toggle-text">
-                <label class="toggle-title" for="opt-mozjpeg">MozJPEG WASM Encoder</label>
-                <span class="toggle-desc">Higher compression ratio vs native canvas JPEG</span>
-              </div>
+              <label class="toggle-title" for="opt-mozjpeg">MozJPEG WASM</label>
               <label class="switch">
                 <input type="checkbox" id="opt-mozjpeg" ${options.useMozJpeg ? 'checked' : ''} />
                 <span class="switch-track"></span>
@@ -880,10 +1106,7 @@ function mountApp(): void {
             </div>
 
             <div class="toggle-row" id="oxipng-row" style="display: none;">
-              <div class="toggle-text">
-                <label class="toggle-title" for="opt-oxipng">OxiPNG Lossless Optimizer</label>
-                <span class="toggle-desc">WASM PNG recompression without quality loss</span>
-              </div>
+              <label class="toggle-title" for="opt-oxipng">OxiPNG Optimizer</label>
               <label class="switch">
                 <input type="checkbox" id="opt-oxipng" ${options.optimizePng ? 'checked' : ''} />
                 <span class="switch-track"></span>
@@ -894,10 +1117,10 @@ function mountApp(): void {
               <div class="field-group">
                 <label for="opt-pdf-page-size">PDF Page Size</label>
                 <select id="opt-pdf-page-size" class="select-input">
-                  <option value="fit" ${options.pdfPageSize === 'fit' ? 'selected' : ''}>Fit to Image (Exact, No Margins)</option>
-                  <option value="a4" ${options.pdfPageSize === 'a4' ? 'selected' : ''}>A4 (Auto Portrait / Landscape)</option>
-                  <option value="a5" ${options.pdfPageSize === 'a5' ? 'selected' : ''}>A5 (Auto Portrait / Landscape)</option>
-                  <option value="letter" ${options.pdfPageSize === 'letter' ? 'selected' : ''}>US Letter (Auto Portrait / Landscape)</option>
+                  <option value="fit" ${options.pdfPageSize === 'fit' ? 'selected' : ''}>Fit to Image (Exact)</option>
+                  <option value="a4" ${options.pdfPageSize === 'a4' ? 'selected' : ''}>A4 (Auto Orientation)</option>
+                  <option value="a5" ${options.pdfPageSize === 'a5' ? 'selected' : ''}>A5 (Auto Orientation)</option>
+                  <option value="letter" ${options.pdfPageSize === 'letter' ? 'selected' : ''}>US Letter (Auto Orientation)</option>
                 </select>
               </div>
             </div>
@@ -924,154 +1147,172 @@ function mountApp(): void {
               </div>
             </div>
 
-            <p class="toggle-desc" id="fixed-codec-note" style="display: none; margin: 0;"></p>
+            <p class="toggle-desc mono" id="fixed-codec-note" style="display: none; margin: 0;"></p>
           </div>
 
-          <div class="inspector-section">
-            <div class="section-head">
-              <h2 class="section-title">Resize &amp; Canvas</h2>
-              <span class="section-hint" id="resize-hint">Keep original</span>
-            </div>
+          <details class="inspector-accordion" id="accordion-resize">
+            <summary class="inspector-accordion-summary">
+              <span class="section-title">Resize &amp; Canvas</span>
+              <span class="accordion-summary-right">
+                <span class="accordion-summary-value mono" id="resize-hint">Original</span>
+                <svg class="accordion-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </span>
+            </summary>
 
-            <div class="control-row" id="pdf-dpi-row" style="display: none;">
-              <div class="field-group">
-                <label for="opt-pdf-dpi">PDF Input Render Resolution</label>
-                <select id="opt-pdf-dpi" class="select-input">
-                  <option value="150" ${options.pdfDpi === 150 ? 'selected' : ''}>150 DPI · Standard (Fast &amp; Balanced)</option>
-                  <option value="200" ${options.pdfDpi === 200 ? 'selected' : ''}>200 DPI · Sharp Document</option>
-                  <option value="300" ${options.pdfDpi === 300 ? 'selected' : ''}>300 DPI · Print Quality (High RAM)</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="control-row">
-              <div class="segmented" role="group" aria-label="Resize mode" id="resize-mode-group">
-                <button type="button" id="resize-mode-original" data-resize="original" class="active">Original</button>
-                <button type="button" id="resize-mode-fit" data-resize="fit">Fit</button>
-                <button type="button" id="resize-mode-exact" data-resize="exact">Exact</button>
-                <button type="button" id="resize-mode-percent" data-resize="percent">Scale %</button>
-              </div>
-            </div>
-
-            <div class="control-row" id="resize-dims-row" style="display: none;">
-              <div class="input-pair">
+            <div class="inspector-accordion-body">
+              <div class="control-row" id="pdf-dpi-row" style="display: none;">
                 <div class="field-group">
-                  <label for="opt-max-width" id="opt-max-width-label">Max Width (px)</label>
-                  <input
-                    type="number"
-                    id="opt-max-width"
-                    class="text-input mono"
-                    min="1"
-                    max="16384"
-                    step="1"
-                    value="${options.maxWidth}"
-                  />
-                </div>
-                <div class="field-group">
-                  <label for="opt-max-height" id="opt-max-height-label">Max Height (px)</label>
-                  <input
-                    type="number"
-                    id="opt-max-height"
-                    class="text-input mono"
-                    min="1"
-                    max="16384"
-                    step="1"
-                    value="${options.maxHeight}"
-                  />
+                  <label for="opt-pdf-dpi">PDF Render Resolution</label>
+                  <select id="opt-pdf-dpi" class="select-input">
+                    <option value="150" ${options.pdfDpi === 150 ? 'selected' : ''}>150 DPI · Standard</option>
+                    <option value="200" ${options.pdfDpi === 200 ? 'selected' : ''}>200 DPI · Sharp</option>
+                    <option value="300" ${options.pdfDpi === 300 ? 'selected' : ''}>300 DPI · Print</option>
+                  </select>
                 </div>
               </div>
-            </div>
 
-            <div class="control-row" id="resize-fit-row" style="display: none;">
-              <div class="field-group">
-                <label for="opt-fit-strategy">Fit Strategy</label>
-                <select id="opt-fit-strategy" class="select-input">
-                  <option value="contain" ${options.fitStrategy === 'contain' ? 'selected' : ''}>Contain (fit inside box)</option>
-                  <option value="cover" ${options.fitStrategy === 'cover' ? 'selected' : ''}>Cover (center crop)</option>
-                  <option value="stretch" ${options.fitStrategy === 'stretch' ? 'selected' : ''}>Stretch (exact fill)</option>
-                </select>
+              <div class="control-row">
+                <div class="segmented" role="group" aria-label="Resize mode" id="resize-mode-group">
+                  <button type="button" id="resize-mode-original" data-resize="original" class="active">Original</button>
+                  <button type="button" id="resize-mode-fit" data-resize="fit">Fit</button>
+                  <button type="button" id="resize-mode-exact" data-resize="exact">Exact</button>
+                  <button type="button" id="resize-mode-percent" data-resize="percent">Scale %</button>
+                </div>
               </div>
-            </div>
 
-            <div class="control-row" id="resize-percent-row" style="display: none;">
-              <div class="control-label-row">
-                <label for="opt-scale-percent">Scale Percentage</label>
-                <span class="control-value" id="opt-scale-percent-val">${options.scalePercent}%</span>
+              <div class="control-row" id="resize-dims-row" style="display: none;">
+                <div class="input-pair">
+                  <div class="field-group">
+                    <label for="opt-max-width" id="opt-max-width-label">Max Width (px)</label>
+                    <input
+                      type="number"
+                      id="opt-max-width"
+                      class="text-input mono"
+                      min="1"
+                      max="16384"
+                      step="1"
+                      value="${options.maxWidth}"
+                    />
+                  </div>
+                  <div class="field-group">
+                    <label for="opt-max-height" id="opt-max-height-label">Max Height (px)</label>
+                    <input
+                      type="number"
+                      id="opt-max-height"
+                      class="text-input mono"
+                      min="1"
+                      max="16384"
+                      step="1"
+                      value="${options.maxHeight}"
+                    />
+                  </div>
+                </div>
               </div>
-              <input
-                type="range"
-                id="opt-scale-percent"
-                min="10"
-                max="200"
-                step="5"
-                value="${options.scalePercent}"
-              />
-            </div>
 
-            <div class="color-row" id="matte-color-row" style="display: none;">
-              <div class="toggle-text">
-                <label class="toggle-title" for="opt-matte-color">Background Matte</label>
-                <span class="toggle-desc">Fills transparent regions for opaque output</span>
+              <div class="control-row" id="resize-fit-row" style="display: none;">
+                <div class="field-group">
+                  <label for="opt-fit-strategy">Fit Strategy</label>
+                  <select id="opt-fit-strategy" class="select-input">
+                    <option value="contain" ${options.fitStrategy === 'contain' ? 'selected' : ''}>Contain (fit inside box)</option>
+                    <option value="cover" ${options.fitStrategy === 'cover' ? 'selected' : ''}>Cover (center crop)</option>
+                    <option value="stretch" ${options.fitStrategy === 'stretch' ? 'selected' : ''}>Stretch (exact fill)</option>
+                  </select>
+                </div>
               </div>
-              <div class="color-picker-wrap">
-                <span class="mono section-hint" id="opt-matte-hex">${options.matteColor.toUpperCase()}</span>
+
+              <div class="control-row" id="resize-percent-row" style="display: none;">
+                <div class="control-label-row">
+                  <label for="opt-scale-percent">Scale Percentage</label>
+                  <span class="control-value" id="opt-scale-percent-val">${options.scalePercent}%</span>
+                </div>
                 <input
-                  type="color"
-                  id="opt-matte-color"
-                  class="color-input"
-                  value="${options.matteColor}"
+                  type="range"
+                  id="opt-scale-percent"
+                  min="10"
+                  max="200"
+                  step="5"
+                  value="${options.scalePercent}"
                 />
               </div>
-            </div>
-          </div>
 
-          <div class="inspector-section">
-            <div class="section-head">
-              <h2 class="section-title">Big-File Protection &amp; Privacy</h2>
-              <span class="section-hint">Runtime</span>
-            </div>
-
-            <div class="control-row">
-              <div class="toggle-row">
-                <div class="toggle-text">
-                  <label class="toggle-title" for="opt-strip-metadata">Strip EXIF &amp; metadata</label>
-                  <span class="toggle-desc" id="strip-metadata-desc">
-                    Removes GPS location, camera model &amp; software tags
-                  </span>
+              <div class="color-row" id="matte-color-row" style="display: none;">
+                <label class="toggle-title" for="opt-matte-color">Background Matte</label>
+                <div class="color-picker-wrap">
+                  <span class="mono section-hint" id="opt-matte-hex">${options.matteColor.toUpperCase()}</span>
+                  <input
+                    type="color"
+                    id="opt-matte-color"
+                    class="color-input"
+                    value="${options.matteColor}"
+                  />
                 </div>
-                <label class="switch">
-                  <input type="checkbox" id="opt-strip-metadata" ${options.stripMetadata ? 'checked' : ''} />
-                  <span class="switch-track"></span>
-                </label>
               </div>
             </div>
+          </details>
 
-            <div class="control-row">
-              <div class="control-label-row">
-                <label for="engine-workers">Parallel Workers</label>
-                <span class="control-value" id="engine-workers-val">${engineSettings.maxWorkers} / ${HARDWARE_CORES} cores</span>
-              </div>
-              <input
-                type="range"
-                id="engine-workers"
-                min="1"
-                max="${HARDWARE_CORES}"
-                step="1"
-                value="${engineSettings.maxWorkers}"
-              />
-            </div>
+          <details class="inspector-accordion" id="accordion-engine">
+            <summary class="inspector-accordion-summary">
+              <span class="section-title">Engine &amp; Privacy</span>
+              <span class="accordion-summary-right">
+                <span class="accordion-summary-value mono" id="engine-summary-hint">${formatEngineSummary()}</span>
+                <svg class="accordion-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </span>
+            </summary>
 
-            <div class="control-row">
-              <div class="field-group">
-                <label for="engine-memory">Memory Budget</label>
-                <select id="engine-memory" class="select-input">
-                  <option value="512" ${engineSettings.memoryBudgetMB === 512 ? 'selected' : ''}>512 MB · Conservative (Mobile / Low RAM)</option>
-                  <option value="1024" ${engineSettings.memoryBudgetMB === 1024 ? 'selected' : ''}>1024 MB · Balanced (Recommended)</option>
-                  <option value="2048" ${engineSettings.memoryBudgetMB === 2048 ? 'selected' : ''}>2048 MB · High Throughput (Desktop)</option>
-                </select>
+            <div class="inspector-accordion-body">
+              <div class="control-row">
+                <div class="toggle-row">
+                  <label class="toggle-title" for="opt-strip-metadata">Strip EXIF &amp; GPS</label>
+                  <label class="switch">
+                    <input type="checkbox" id="opt-strip-metadata" ${options.stripMetadata ? 'checked' : ''} />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="control-row">
+                <div class="control-label-row">
+                  <label for="engine-workers">Parallel Workers</label>
+                  <span class="control-value" id="engine-workers-val">${engineSettings.maxWorkers} / ${HARDWARE_CORES} cores</span>
+                </div>
+                <input
+                  type="range"
+                  id="engine-workers"
+                  min="1"
+                  max="${HARDWARE_CORES}"
+                  step="1"
+                  value="${engineSettings.maxWorkers}"
+                />
+              </div>
+
+              <div class="control-row">
+                <div class="field-group">
+                  <label for="engine-memory">Memory Budget</label>
+                  <select id="engine-memory" class="select-input">
+                    <option value="512" ${engineSettings.memoryBudgetMB === 512 ? 'selected' : ''}>512 MB · Conservative</option>
+                    <option value="1024" ${engineSettings.memoryBudgetMB === 1024 ? 'selected' : ''}>1024 MB · Balanced</option>
+                    <option value="2048" ${engineSettings.memoryBudgetMB === 2048 ? 'selected' : ''}>2048 MB · High Throughput</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="inspector-memory-box">
+                <div class="memory-meter">
+                  <div class="telemetry-item">
+                    <span class="telemetry-label" id="tel-ram-label">RAM Budget</span>
+                    <span class="telemetry-value mono" id="tel-ram-value">0 / ${engineSettings.memoryBudgetMB} MB</span>
+                  </div>
+                  <div class="memory-track" aria-hidden="true">
+                    <div class="memory-fill" id="tel-ram-fill" style="width: 0%;"></div>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
+          </details>
 
           <div class="inspector-cta">
             <button type="button" id="inspector-convert-btn" class="btn btn-primary" disabled>
@@ -1087,50 +1328,44 @@ function mountApp(): void {
         </aside>
       </main>
 
+      <section class="guide-view" id="guide-view" aria-label="PixelForge Guide" hidden></section>
+
       <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
     </div>
   `;
+
+  const guideViewEl = document.getElementById('guide-view');
+  if (guideViewEl) {
+    guideController = mountGuideView(guideViewEl, {
+      onBack: () => navigateTo({ view: 'converter' }),
+      onSelectTab: (tab) => navigateTo({ view: 'guide', tab }),
+      onGenerateSample: (preset) => {
+        void handleGenerateSample(preset);
+      },
+      onTriggerInstall: () => {
+        void handleInstallAction();
+      },
+      onCopyLink: () => {
+        showToast('App link copied to clipboard.');
+      },
+    });
+  }
 
   bindEvents();
   applyAppearance();
   syncInspectorUI();
   updateRuntimeChips();
   updateWorkspaceVisibility();
+  applyRoute(parseHashRoute(window.location.hash));
 }
 
 // ---- Reactive In-Place Updaters (Preserve Focus & Smooth Progress Transitions) ----
 
 function updateRuntimeChips(): void {
-  const dot = document.getElementById('runtime-status-dot');
-  const statusText = document.getElementById('runtime-status-text');
-  const workersVal = document.getElementById('runtime-workers-val');
-  const storageVal = document.getElementById('runtime-storage-val');
-  const installBtn = document.getElementById('install-pwa-btn');
-
-  if (dot && statusText) {
-    if (!isOnline) {
-      dot.classList.add('offline');
-      statusText.textContent = offlineReady ? 'Offline · Ready' : 'Offline';
-    } else {
-      dot.classList.remove('offline');
-      statusText.textContent = offlineReady ? 'Offline-Ready' : 'Online';
-    }
-  }
-
-  if (workersVal) {
-    workersVal.textContent =
-      telemetry.activeWorkers > 0
-        ? `${telemetry.activeWorkers}/${telemetry.maxWorkers} active`
-        : `${telemetry.maxWorkers} cores`;
-  }
-
-  if (storageVal) {
-    storageVal.textContent = opfsReady ? 'OPFS Staging' : 'Memory Staging';
-  }
-
-  if (installBtn) {
-    setVisible(installBtn, !isAppInstalledStandalone());
-  }
+  const showInstall = !isAppInstalledStandalone();
+  setVisible(document.getElementById('install-pwa-btn'), showInstall);
+  setVisible(document.getElementById('mobile-install-btn'), showInstall);
+  syncGuideRuntime();
 }
 
 function syncInspectorUI(): void {
@@ -1159,7 +1394,7 @@ function syncInspectorUI(): void {
   if (engineLabel) engineLabel.textContent = spec.engineLabel;
 
   const hintLabel = document.getElementById('format-hint-label');
-  if (hintLabel) hintLabel.textContent = spec.hint;
+  if (hintLabel) hintLabel.textContent = formatSpecTags(options.format);
 
   // Quality & Compression section
   const qualityRow = document.getElementById('quality-row');
@@ -1217,7 +1452,7 @@ function syncInspectorUI(): void {
     setVisible(fixedNote, noteText.length > 0);
   }
 
-  // Resize section
+  // Resize accordion & live summary
   document.querySelectorAll<HTMLButtonElement>('#resize-mode-group button').forEach((btn) => {
     const active = btn.dataset.resize === options.resizeMode;
     btn.classList.toggle('active', active);
@@ -1225,12 +1460,7 @@ function syncInspectorUI(): void {
 
   const resizeHint = document.getElementById('resize-hint');
   if (resizeHint) {
-    if (options.resizeMode === 'original') resizeHint.textContent = 'Keep original';
-    else if (options.resizeMode === 'fit')
-      resizeHint.textContent = `Max ${options.maxWidth}×${options.maxHeight}`;
-    else if (options.resizeMode === 'exact')
-      resizeHint.textContent = `${options.maxWidth}×${options.maxHeight} ${options.fitStrategy}`;
-    else resizeHint.textContent = `${options.scalePercent}% scale`;
+    resizeHint.textContent = formatResizeSummary(hasPdfInQueue);
   }
 
   setVisible(
@@ -1255,12 +1485,10 @@ function syncInspectorUI(): void {
   const matteHex = document.getElementById('opt-matte-hex');
   if (matteHex) matteHex.textContent = options.matteColor.toUpperCase();
 
-  // Privacy & Engine
-  const stripDesc = document.getElementById('strip-metadata-desc');
-  if (stripDesc) {
-    stripDesc.textContent = options.stripMetadata
-      ? 'Removes GPS location, camera model & software tags'
-      : 'Preserves EXIF metadata on JPEG → JPEG conversions (pixels auto-rotated)';
+  // Engine & Privacy accordion live summary
+  const engineSummaryHint = document.getElementById('engine-summary-hint');
+  if (engineSummaryHint) {
+    engineSummaryHint.textContent = formatEngineSummary();
   }
 
   const workersVal = document.getElementById('engine-workers-val');
@@ -1298,23 +1526,15 @@ function updateWorkspaceVisibility(): void {
   const hasFiles = items.length > 0;
   const dropzone = document.getElementById('dropzone');
   const heading = document.getElementById('dropzone-heading');
-  const subtext = document.getElementById('dropzone-subtext');
-  const formatsLine = document.getElementById('dropzone-formats');
 
   if (dropzone) {
     dropzone.classList.toggle('compact', hasFiles);
   }
   if (heading) {
     heading.textContent = hasFiles
-      ? 'Add more photos, images, or PDFs'
-      : 'Choose Photos or drop images & PDFs';
+      ? 'Add more images or PDFs'
+      : 'Add photos, images, or PDFs';
   }
-  if (subtext) {
-    subtext.innerHTML = hasFiles
-      ? 'Choose more photos, snap a picture, drop files, or paste (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>).'
-      : 'Pick directly from your phone gallery, snap a photo, paste (<kbd class="mono">Ctrl+V</kbd> / <kbd class="mono">⌘V</kbd>), or drop files — 100% local &amp; big-file safe.';
-  }
-  setVisible(formatsLine, !hasFiles);
 
   setVisible(document.getElementById('telemetry-bar'), hasFiles);
   setVisible(document.getElementById('queue-panel'), hasFiles);
@@ -1328,6 +1548,7 @@ function updateTelemetryBar(): void {
   const bytesEl = document.getElementById('tel-bytes');
   const savingsWrap = document.getElementById('tel-savings-wrap');
   const savingsEl = document.getElementById('tel-savings');
+  const throttledPill = document.getElementById('tel-ram-throttled-pill');
   const ramLabel = document.getElementById('tel-ram-label');
   const ramVal = document.getElementById('tel-ram-value');
   const ramFill = document.getElementById('tel-ram-fill');
@@ -1372,6 +1593,8 @@ function updateTelemetryBar(): void {
     }
   }
 
+  setVisible(throttledPill, telemetry.throttledForMemory);
+
   if (ramLabel && ramVal && ramFill) {
     const pct = Math.min(100, Math.round((telemetry.activeMemoryMB / telemetry.budgetMemoryMB) * 100));
     ramLabel.textContent = telemetry.throttledForMemory
@@ -1381,6 +1604,8 @@ function updateTelemetryBar(): void {
     ramFill.style.width = `${pct}%`;
     ramFill.classList.toggle('throttled', telemetry.throttledForMemory || pct >= 85);
   }
+
+  syncGuideRuntime();
 }
 
 function updateBatchAndCtaState(): void {
@@ -1475,18 +1700,7 @@ function updateBatchAndCtaState(): void {
     batchClearBtn.disabled = total === 0;
   }
 
-  const sampleHdBtn = document.getElementById('sample-hd-btn') as HTMLButtonElement | null;
-  const sample6kBtn = document.getElementById('sample-6k-btn') as HTMLButtonElement | null;
-  if (sampleHdBtn) {
-    sampleHdBtn.disabled = generatingSample !== null;
-    sampleHdBtn.textContent =
-      generatingSample === 'studio' ? 'Generating HD…' : 'Try HD Studio Sample';
-  }
-  if (sample6kBtn) {
-    sample6kBtn.disabled = generatingSample !== null;
-    sample6kBtn.textContent =
-      generatingSample === 'big-6k' ? 'Generating 6K (22 MP)…' : '6K Big-File Test (22 MP)';
-  }
+  syncGuideRuntime();
 }
 
 // ---- Queue Row Rendering & Granular Patching ----
@@ -2211,6 +2425,9 @@ async function handleGenerateSample(preset: 'studio' | 'big-6k'): Promise<void> 
   try {
     const file = await generateSampleImage(preset);
     await addFiles([file]);
+    if (currentRoute.view === 'guide') {
+      navigateTo({ view: 'converter' });
+    }
     showToast(
       preset === 'big-6k'
         ? `Generated 6K stress sample (${formatBytes(file.size)}) locally.`
@@ -2317,14 +2534,6 @@ function bindEvents(): void {
     }
   });
 
-  document.getElementById('sample-hd-btn')?.addEventListener('click', () => {
-    void handleGenerateSample('studio');
-  });
-
-  document.getElementById('sample-6k-btn')?.addEventListener('click', () => {
-    void handleGenerateSample('big-6k');
-  });
-
   // Drag-and-drop on dropzone + prevent accidental browser file navigation on window
   let dragDepth = 0;
   dropzone?.addEventListener('dragenter', (e) => {
@@ -2352,7 +2561,11 @@ function bindEvents(): void {
     dragDepth = 0;
     dropzone.classList.remove('drag-active');
     if (!e.dataTransfer) return;
-    void extractDroppedFiles(e.dataTransfer).then((dropped) => addFiles(dropped));
+    void extractDroppedFiles(e.dataTransfer).then(async (dropped) => {
+      if (dropped.length === 0) return;
+      await addFiles(dropped);
+      if (currentRoute.view === 'guide') navigateTo({ view: 'converter' });
+    });
   });
 
   window.addEventListener('dragover', (e) => {
@@ -2364,7 +2577,11 @@ function bindEvents(): void {
     if (dropzone && e.target instanceof Node && dropzone.contains(e.target)) return;
     e.preventDefault();
     if (!e.dataTransfer) return;
-    void extractDroppedFiles(e.dataTransfer).then((dropped) => addFiles(dropped));
+    void extractDroppedFiles(e.dataTransfer).then(async (dropped) => {
+      if (dropped.length === 0) return;
+      await addFiles(dropped);
+      if (currentRoute.view === 'guide') navigateTo({ view: 'converter' });
+    });
   });
 
   // Global clipboard paste (Ctrl+V / Cmd+V)
@@ -2389,6 +2606,7 @@ function bindEvents(): void {
     if (pastedFiles.length > 0) {
       e.preventDefault();
       void addFiles(pastedFiles).then(() => {
+        if (currentRoute.view === 'guide') navigateTo({ view: 'converter' });
         showToast(
           `Pasted ${pastedFiles.length} ${pastedFiles.length === 1 ? 'file' : 'files'} from clipboard.`,
         );
@@ -2666,14 +2884,32 @@ function bindEvents(): void {
     updateRuntimeChips();
   });
 
-  // Memory Budget select (live updates worker pool)
+  // Memory Budget select (live updates worker pool & accordion summary)
   document.getElementById('engine-memory')?.addEventListener('change', (e) => {
     engineSettings.memoryBudgetMB = Number((e.target as HTMLSelectElement).value);
     workerPool.updateSettings(engineSettings);
+    syncInspectorUI();
     updateTelemetryBar();
   });
 
-  // Appearance controls (Theme cycle + Liquid Glass toggle)
+  // Topbar Brand (return to Converter when viewing Guide)
+  document.getElementById('brand-home-btn')?.addEventListener('click', () => {
+    setMobileMenuOpen(false);
+    if (currentRoute.view !== 'converter') {
+      navigateTo({ view: 'converter' });
+    }
+  });
+
+  // Desktop Guide toggle button
+  document.getElementById('guide-toggle-btn')?.addEventListener('click', () => {
+    if (currentRoute.view === 'guide') {
+      navigateTo({ view: 'converter' });
+    } else {
+      navigateTo({ view: 'guide', tab: 'overview' });
+    }
+  });
+
+  // Appearance controls (Desktop Theme cycle + Liquid Glass toggle)
   document.getElementById('theme-toggle-btn')?.addEventListener('click', () => {
     cycleThemePreference();
   });
@@ -2682,18 +2918,92 @@ function bindEvents(): void {
     toggleGlassMode();
   });
 
-  // PWA Install button
-  document.getElementById('install-pwa-btn')?.addEventListener('click', async () => {
-    if (!deferredInstallPrompt) {
-      openInstallModal(() => showToast('Link copied — open in Safari or Chrome to install.'));
+  // Desktop PWA Install button
+  document.getElementById('install-pwa-btn')?.addEventListener('click', () => {
+    void handleInstallAction();
+  });
+
+  // Mobile Menu button & Frosted Liquid Glass Popover
+  const mobileMenuBtn = document.getElementById('mobile-menu-btn') as HTMLButtonElement | null;
+  const mobilePopover = document.getElementById('mobile-nav-popover');
+
+  const getVisiblePopoverItems = (): HTMLButtonElement[] => {
+    if (!mobilePopover) return [];
+    return Array.from(
+      mobilePopover.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'),
+    ).filter((btn) => btn.style.display !== 'none' && !btn.hidden);
+  };
+
+  mobileMenuBtn?.addEventListener('click', () => {
+    setMobileMenuOpen(!mobileMenuOpen);
+  });
+
+  mobileMenuBtn?.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!mobileMenuOpen) setMobileMenuOpen(true);
+      getVisiblePopoverItems()[0]?.focus();
+    }
+  });
+
+  mobilePopover?.addEventListener('keydown', (e) => {
+    if (
+      e.key !== 'ArrowDown' &&
+      e.key !== 'ArrowUp' &&
+      e.key !== 'Home' &&
+      e.key !== 'End'
+    ) {
       return;
     }
-    await deferredInstallPrompt.prompt();
-    const { outcome } = await deferredInstallPrompt.userChoice;
-    deferredInstallPrompt = null;
-    updateRuntimeChips();
-    if (outcome === 'accepted') {
-      showToast('PixelForge installed as a standalone local app.');
+    const visibleItems = getVisiblePopoverItems();
+    if (visibleItems.length === 0) return;
+    e.preventDefault();
+    const currentIdx = visibleItems.findIndex((el) => el === document.activeElement);
+    let nextIdx = 0;
+    if (e.key === 'ArrowDown') nextIdx = (currentIdx + 1) % visibleItems.length;
+    else if (e.key === 'ArrowUp')
+      nextIdx = currentIdx <= 0 ? visibleItems.length - 1 : currentIdx - 1;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = visibleItems.length - 1;
+    visibleItems[nextIdx]?.focus();
+  });
+
+  document.getElementById('mobile-theme-btn')?.addEventListener('click', () => {
+    cycleThemePreference();
+    setMobileMenuOpen(false);
+  });
+
+  document.getElementById('mobile-glass-btn')?.addEventListener('click', () => {
+    toggleGlassMode();
+    setMobileMenuOpen(false);
+  });
+
+  document.getElementById('mobile-install-btn')?.addEventListener('click', () => {
+    setMobileMenuOpen(false);
+    void handleInstallAction();
+  });
+
+  document.getElementById('mobile-guide-btn')?.addEventListener('click', () => {
+    setMobileMenuOpen(false);
+    if (currentRoute.view === 'guide') {
+      navigateTo({ view: 'converter' });
+    } else {
+      navigateTo({ view: 'guide', tab: 'overview' });
+    }
+  });
+
+  document.addEventListener('pointerdown', (e) => {
+    if (!mobileMenuOpen || !mobilePopover || !mobileMenuBtn) return;
+    const target = e.target as Node | null;
+    if (target && !mobilePopover.contains(target) && !mobileMenuBtn.contains(target)) {
+      setMobileMenuOpen(false);
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && mobileMenuOpen) {
+      e.preventDefault();
+      setMobileMenuOpen(false, { restoreFocus: true });
     }
   });
 }
@@ -2713,12 +3023,33 @@ if (darkMediaQuery) {
   }
 }
 
+if (desktopMediaQuery) {
+  const handleDesktopResize = (e: MediaQueryListEvent): void => {
+    if (e.matches && mobileMenuOpen) {
+      setMobileMenuOpen(false);
+    }
+  };
+  if (typeof desktopMediaQuery.addEventListener === 'function') {
+    desktopMediaQuery.addEventListener('change', handleDesktopResize);
+  } else if (typeof desktopMediaQuery.addListener === 'function') {
+    desktopMediaQuery.addListener(handleDesktopResize);
+  }
+}
+
 applyAppearance();
 
 workerPool.onTelemetry((next) => {
   telemetry = next;
   updateRuntimeChips();
   updateTelemetryBar();
+});
+
+window.addEventListener('hashchange', () => {
+  applyRoute(parseHashRoute(window.location.hash));
+});
+
+window.addEventListener('popstate', () => {
+  applyRoute(parseHashRoute(window.location.hash));
 });
 
 window.addEventListener('online', () => {
@@ -2754,6 +3085,7 @@ registerSW({
 mountApp();
 
 void outputStorage.init().then((usingOpfs) => {
+  storageChecked = true;
   opfsReady = usingOpfs;
   updateRuntimeChips();
 });
