@@ -83,4 +83,8 @@ This repository includes a ready-to-use GitHub Actions workflow at [`.github/wor
 3. Under **Build and deployment → Source**, select **GitHub Actions**.
 4. Push to `main` (or open **Actions → Deploy to GitHub Pages → Run workflow**) to build and publish `dist/` automatically.
 
-No custom headers, environment variables, or `base` path overrides are required.
+No custom headers or `base` path overrides are required.
+
+### Cloudflare Web Analytics
+
+Production builds include the privacy-friendly [Cloudflare Web Analytics](https://www.cloudflare.com/web-analytics/) beacon (anonymous page views and visits only—no cookies, personal data, or file uploads). It is skipped during `npm run dev` and can be overridden with the `VITE_CF_WEB_ANALYTICS_TOKEN` environment/GitHub Actions variable.

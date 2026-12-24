@@ -32,6 +32,8 @@ jobs:
         run: npm ci
 
       - name: Build production bundle
+        env:
+          VITE_CF_WEB_ANALYTICS_TOKEN: ${{ vars.VITE_CF_WEB_ANALYTICS_TOKEN }}
         run: npm run build
 
       - name: Configure GitHub Pages
