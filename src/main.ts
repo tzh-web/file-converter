@@ -18,10 +18,12 @@ import {
   type ResizeMode,
   type RotationDegrees,
 } from './types/converter';
+import type { ScanFilterMode } from './engine/documentScanner';
 import { openBookModal } from './ui/bookModal';
 import { openCompareModal } from './ui/compareModal';
 import { mountGuideView, type GuideTab, type GuideViewController } from './ui/guideView';
 import { isAppInstalledStandalone, openInstallModal } from './ui/installModal';
+import { openScannerModal } from './ui/scannerModal';
 import { createSafeThumbnail, createThumbnailFromBlob } from './ui/thumbnails';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -1864,6 +1866,7 @@ function buildRowInnerHtml(item: FileItem, index = 0, total = items.length): str
         <button type="button" class="btn btn-ghost btn-icon-sm" data-action="move-down" ${isLast ? 'disabled' : ''} title="Move page down" aria-label="Move ${escapeHtml(item.name)} down">↓</button>
         <button type="button" class="btn btn-ghost btn-icon-sm" data-action="rotate" ${isProcessing ? 'disabled' : ''} title="Rotate 90° clockwise" aria-label="Rotate ${escapeHtml(item.name)} 90°">↻</button>
       </div>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="scan" ${isProcessing ? 'disabled' : ''} title="Document Scanner: deskew &amp; enhance">Scan</button>
       ${
         isDone
           ? `<button type="button" class="btn btn-ghost btn-sm" data-action="compare">${compareLabel}</button>
@@ -2398,6 +2401,81 @@ async function handleCompareItem(item: FileItem): Promise<void> {
   openCompareModal(item, blob);
 }
 
+const SCAN_FILTER_LABELS: Record<ScanFilterMode, string> = {
+  original: 'Original',
+  'magic-color': 'Magic Color',
+  grayscale: 'Grayscale',
+  bw: 'B&W Scan',
+};
+
+function handleScanItem(item: FileItem): void {
+  if (item.status === 'processing') return;
+  openScannerModal({
+    item,
+    workerPool,
+    conversionOptions: {
+      ...options,
+      icoSizes: [...options.icoSizes],
+    },
+    onToast: (msg) => showToast(msg),
+    onApply: ({ file, width, height, filter }) => {
+      const target = items.find((i) => i.id === item.id);
+      if (!target) return;
+
+      clearCompletionPulse(target.id);
+      if (target.storageKey) {
+        void outputStorage.remove(target.storageKey);
+      }
+
+      target.file = file;
+      target.name = file.name;
+      target.size = file.size;
+      target.detectedFormat = file.type === 'image/png' ? 'png' : 'jpeg';
+      target.width = width;
+      target.height = height;
+      target.rotation = 0;
+      target.exif = { hasExif: false };
+      target.isBigFile = file.size > 20 * 1024 * 1024 || width * height > 20_000_000;
+      target.status = 'queued';
+      target.stage = 'Scanned · Ready';
+      target.progress = 0;
+      target.storageKey = undefined;
+      target.outputName = undefined;
+      target.outputMime = undefined;
+      target.outputSize = undefined;
+      target.outputWidth = undefined;
+      target.outputHeight = undefined;
+      target.durationMs = undefined;
+      target.codecUsed = undefined;
+      target.metadataStripped = undefined;
+      target.error = undefined;
+      target.pdfPage = undefined;
+      target.pdfTotalPages = undefined;
+
+      updateQueueRow(target);
+      updateBatchAndCtaState();
+
+      void createSafeThumbnail(file, target.detectedFormat).then((url) => {
+        if (!url) return;
+        const stillPresent = items.find((x) => x.id === target.id);
+        if (!stillPresent) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        if (stillPresent.thumbUrl) {
+          URL.revokeObjectURL(stillPresent.thumbUrl);
+        }
+        stillPresent.thumbUrl = url;
+        patchQueueRowThumb(stillPresent);
+      });
+
+      showToast(
+        `Applied ${SCAN_FILTER_LABELS[filter]} scan (${width} × ${height} px) — ready to convert.`,
+      );
+    },
+  });
+}
+
 function handleRemoveItem(id: string): void {
   const idx = items.findIndex((i) => i.id === id);
   if (idx === -1) return;
@@ -2732,6 +2810,8 @@ function bindEvents(): void {
       if (idx < items.length - 1) reorderQueueItem(idx, idx + 1);
     } else if (action === 'rotate') {
       rotateQueueItem(id);
+    } else if (action === 'scan') {
+      handleScanItem(item);
     } else if (action === 'download') {
       void handleDownloadItem(item);
     } else if (action === 'share') {

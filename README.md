@@ -4,6 +4,8 @@
 
 PixelForge converts, resizes, strips metadata from, and packages images directly inside your browser using lazy-loaded WebAssembly codecs and parallel Web Workers. No files ever leave your device, no backend server is required, and no special cross-origin HTTP headers are needed.
 
+![PixelForge Architecture & Feature Overview](docs/pixelforge-architecture.png)
+
 ## Why It Runs Independently
 
 - **Zero backend, zero uploads:** All decoding, color compositing, resizing, encoding, EXIF stripping, and ZIP packaging execute locally in the browser.
@@ -30,6 +32,15 @@ PixelForge converts, resizes, strips metadata from, and packages images directly
 | **PDF** | `.pdf` | Yes | Yes | `pdfjs-dist` multi-page rasterizer (in) / Pure TS PDF 1.4 encoder & batch merger (out) | Yes | Yes | No (matte fill) |
 
 Additional processing controls include direct mobile **Choose Photos** (`accept="image/*"`) and **Take Photo** (`capture="environment"`) intake, one-tap **Quick Phone Presets** (`Phone Share JPG`, `Compact WebP`, `High-Res JPG`, `Scan → A4 PDF`), native **Share / Save** via Web Share API Level 2 (single and batch up to 10 files), flexible resizing (`original`, `fit`, `exact`, `percent` with `contain`, `cover`, or `stretch`), customizable matte background compositing for non-alpha targets, PDF page size presets (`Fit to Image`, `A4`, `A5`, `US Letter`), configurable PDF input render DPI (`150` / `200` / `300 DPI`), queue reordering (**Drag & Drop**, **Move Up/Down**, **Natural Sort 1→9**, **Reverse**) with per-page `90°` rotation, and header-slice EXIF/metadata inspection & stripping (with optional JPEG EXIF preservation).
+
+## Document Scanner
+
+Turn photos of physical documents, receipts, whiteboards, or book pages into crisp, flat scans directly from any queue item—100% locally in your browser with zero new dependencies:
+
+- **4-Corner Perspective Deskew:** Drag touch-friendly corner handles (or nudge with keyboard arrows) with automatic Sobel edge detection (`Auto-Detect`), `Full Frame` reset, and in-modal `90°` rotation.
+- **Projective Homography & Bilinear Resampling:** Pure TypeScript 3×3 perspective warp produces sharp, artifact-free text capped safely for mobile canvases (up to `3,200 px`).
+- **4 Document Enhancement Filters:** Switch live between **Original**, **Magic Color** (shadow removal & paper whitening while keeping colored ink vivid), **Grayscale** (background-whitened monochrome), and **B&W Scan** (adaptive Bradley-style thresholding exported as lossless PNG), with fine **Contrast** and **Brightness** sliders.
+- **Direct Workflow Integration:** Applying a scan replaces the queue item non-destructively with a `-scan` file ready for one-tap **`Scan → A4 PDF`**, any of the 11 output formats, or compilation in **Book & Merge Studio**.
 
 ## Book & Merge Studio
 
