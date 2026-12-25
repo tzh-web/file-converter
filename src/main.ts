@@ -18,12 +18,12 @@ import {
   type ResizeMode,
   type RotationDegrees,
 } from './types/converter';
-import type { ScanFilterMode } from './engine/documentScanner';
+import { SCAN_FILTER_META } from './engine/scannerMath';
 import { openBookModal } from './ui/bookModal';
 import { openCompareModal } from './ui/compareModal';
 import { mountGuideView, type GuideTab, type GuideViewController } from './ui/guideView';
 import { isAppInstalledStandalone, openInstallModal } from './ui/installModal';
-import { openScannerModal } from './ui/scannerModal';
+import { mountScannerView, type ScannerViewController } from './ui/scannerView';
 import { createSafeThumbnail, createThumbnailFromBlob } from './ui/thumbnails';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -197,9 +197,10 @@ let isSharing = false;
 let generatingSample: 'studio' | 'big-6k' | null = null;
 let draggedQueueId: string | null = null;
 
-type AppRoute = { view: 'converter' } | { view: 'guide'; tab: GuideTab };
+type AppRoute = { view: 'converter' } | { view: 'scanner' } | { view: 'guide'; tab: GuideTab };
 let currentRoute: AppRoute = { view: 'converter' };
 let guideController: GuideViewController | null = null;
+let scannerController: ScannerViewController | null = null;
 let mobileMenuOpen = false;
 
 const NATURAL_COLLATOR = new Intl.Collator(undefined, {
@@ -243,7 +244,7 @@ const reducedMotionMediaQuery: MediaQueryList | null =
     : null;
 
 const HAPTIC_TAP_SELECTOR =
-  '.btn:not(:disabled), .preset-btn:not(:disabled), .format-btn:not(:disabled), .appearance-btn:not(:disabled), .topbar-menu-btn:not(:disabled), .guide-tab:not(:disabled), .book-format-tab:not(:disabled), .popover-item:not(:disabled), .accordion-summary, .inspector-accordion-summary';
+  '.btn:not(:disabled), .preset-btn:not(:disabled), .format-btn:not(:disabled), .appearance-btn:not(:disabled), .topbar-menu-btn:not(:disabled), .guide-tab:not(:disabled), .book-format-tab:not(:disabled), .popover-item:not(:disabled), .scanner-filter-pill:not(:disabled), .scanner-aspect-chip:not(:disabled), .scanner-step-tab:not(:disabled), .accordion-summary, .inspector-accordion-summary';
 
 function triggerHaptic(pattern: number | number[] = 10): void {
   if (reducedMotionMediaQuery?.matches) return;
@@ -537,6 +538,9 @@ function formatEngineSummary(): string {
 function parseHashRoute(rawHash: string): AppRoute {
   const cleaned = rawHash.replace(/^#\/?/, '').replace(/\/+$/, '').trim().toLowerCase();
   if (!cleaned) return { view: 'converter' };
+  if (cleaned === 'scanner' || cleaned === 'scan') {
+    return { view: 'scanner' };
+  }
   if (cleaned === 'guide' || cleaned === 'guide/overview' || cleaned === 'guide/how-it-works') {
     return { view: 'guide', tab: 'overview' };
   }
@@ -557,6 +561,7 @@ function parseHashRoute(rawHash: string): AppRoute {
 
 function routeToHash(route: AppRoute): string {
   if (route.view === 'converter') return '';
+  if (route.view === 'scanner') return '#scanner';
   if (route.tab === 'overview') return '#guide';
   return `#guide/${route.tab}`;
 }
@@ -590,16 +595,33 @@ function syncGuideRuntime(): void {
 }
 
 function applyRoute(route: AppRoute): void {
-  const viewChanged = currentRoute.view !== route.view;
+  const prevView = currentRoute.view;
+  const viewChanged = prevView !== route.view;
   currentRoute = route;
   setMobileMenuOpen(false);
 
   const converterView = document.getElementById('converter-view');
+  const scannerViewEl = document.getElementById('scanner-view');
   const guideViewEl = document.getElementById('guide-view');
+  const isConverter = route.view === 'converter';
+  const isScanner = route.view === 'scanner';
   const isGuide = route.view === 'guide';
 
-  if (converterView) converterView.hidden = isGuide;
+  if (converterView) converterView.hidden = !isConverter;
+  if (scannerViewEl) scannerViewEl.hidden = !isScanner;
   if (guideViewEl) guideViewEl.hidden = !isGuide;
+
+  const desktopScannerBtn = document.getElementById('scanner-nav-btn');
+  if (desktopScannerBtn) {
+    desktopScannerBtn.classList.toggle('active', isScanner);
+    if (isScanner) desktopScannerBtn.setAttribute('aria-current', 'page');
+    else desktopScannerBtn.removeAttribute('aria-current');
+  }
+
+  const mobileScannerBtn = document.getElementById('mobile-scanner-btn');
+  if (mobileScannerBtn) {
+    mobileScannerBtn.classList.toggle('active', isScanner);
+  }
 
   const desktopGuideBtn = document.getElementById('guide-toggle-btn');
   if (desktopGuideBtn) {
@@ -611,6 +633,13 @@ function applyRoute(route: AppRoute): void {
   const mobileGuideBtn = document.getElementById('mobile-guide-btn');
   if (mobileGuideBtn) {
     mobileGuideBtn.classList.toggle('active', isGuide);
+  }
+
+  if (prevView === 'scanner' && !isScanner) {
+    scannerController?.onHide();
+  }
+  if (isScanner) {
+    scannerController?.onShow();
   }
 
   if (route.view === 'guide') {
@@ -746,6 +775,22 @@ function mountApp(): void {
             <div class="topbar-desktop-actions">
               <button
                 type="button"
+                id="scanner-nav-btn"
+                class="btn btn-ghost btn-sm topbar-scanner-btn"
+                aria-label="Document Scanner workspace"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+                  <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+                  <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+                  <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+                  <line x1="7" y1="12" x2="17" y2="12" />
+                </svg>
+                <span>Scanner</span>
+              </button>
+
+              <button
+                type="button"
                 id="guide-toggle-btn"
                 class="btn btn-ghost btn-sm topbar-guide-btn"
                 aria-label="How It Works guide"
@@ -852,6 +897,20 @@ function mountApp(): void {
 
                 <div class="popover-divider" role="separator"></div>
 
+                <button type="button" id="mobile-scanner-btn" class="popover-item" role="menuitem">
+                  <span class="popover-item-left">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+                      <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+                      <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+                      <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+                      <line x1="7" y1="12" x2="17" y2="12" />
+                    </svg>
+                    <span>Document Scanner</span>
+                  </span>
+                  <span class="popover-item-value">Studio</span>
+                </button>
+
                 <button type="button" id="mobile-guide-btn" class="popover-item" role="menuitem">
                   <span class="popover-item-left">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -933,6 +992,16 @@ function mountApp(): void {
               </button>
               <button type="button" id="pick-folder-btn" class="btn btn-ghost">
                 Folder
+              </button>
+              <button type="button" id="dropzone-scan-btn" class="btn btn-mint">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+                  <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+                  <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+                  <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+                  <line x1="7" y1="12" x2="17" y2="12" />
+                </svg>
+                Scan Document
               </button>
             </div>
           </div>
@@ -1356,11 +1425,39 @@ function mountApp(): void {
         </aside>
       </main>
 
+      <section class="scanner-view" id="scanner-view" aria-label="Document Scanner Workspace" hidden></section>
       <section class="guide-view" id="guide-view" aria-label="PixelForge Guide" hidden></section>
 
       <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
     </div>
   `;
+
+  const scannerViewEl = document.getElementById('scanner-view');
+  if (scannerViewEl) {
+    scannerController = mountScannerView(scannerViewEl, {
+      onBackToConverter: () => navigateTo({ view: 'converter' }),
+      onSendToQueue: async (files) => {
+        await addFiles(files);
+        navigateTo({ view: 'converter' });
+        showToast(
+          `Added ${files.length} scanned ${files.length === 1 ? 'page' : 'pages'} to Converter queue.`,
+        );
+      },
+      onOpenInBookStudio: async (files) => {
+        await addFiles(files);
+        navigateTo({ view: 'converter' });
+        handleOpenBookStudio();
+      },
+      onToast: (msg) => showToast(msg),
+      onHaptic: (pattern) => triggerHaptic(pattern),
+      workerPool,
+      getConversionOptions: () => ({
+        ...options,
+        icoSizes: [...options.icoSizes],
+      }),
+      supportsFileShare,
+    });
+  }
 
   const guideViewEl = document.getElementById('guide-view');
   if (guideViewEl) {
@@ -2401,78 +2498,67 @@ async function handleCompareItem(item: FileItem): Promise<void> {
   openCompareModal(item, blob);
 }
 
-const SCAN_FILTER_LABELS: Record<ScanFilterMode, string> = {
-  original: 'Original',
-  'magic-color': 'Magic Color',
-  grayscale: 'Grayscale',
-  bw: 'B&W Scan',
-};
-
 function handleScanItem(item: FileItem): void {
-  if (item.status === 'processing') return;
-  openScannerModal({
-    item,
-    workerPool,
-    conversionOptions: {
-      ...options,
-      icoSizes: [...options.icoSizes],
-    },
-    onToast: (msg) => showToast(msg),
-    onApply: ({ file, width, height, filter }) => {
-      const target = items.find((i) => i.id === item.id);
-      if (!target) return;
+  if (item.status === 'processing' || !scannerController) return;
+  navigateTo({ view: 'scanner' });
+  void scannerController.openQueueItemFocus(item, ({ file, width, height, filter }) => {
+    const target = items.find((i) => i.id === item.id);
+    if (!target) {
+      navigateTo({ view: 'converter' });
+      return;
+    }
 
-      clearCompletionPulse(target.id);
-      if (target.storageKey) {
-        void outputStorage.remove(target.storageKey);
+    clearCompletionPulse(target.id);
+    if (target.storageKey) {
+      void outputStorage.remove(target.storageKey);
+    }
+
+    target.file = file;
+    target.name = file.name;
+    target.size = file.size;
+    target.detectedFormat = file.type === 'image/png' ? 'png' : 'jpeg';
+    target.width = width;
+    target.height = height;
+    target.rotation = 0;
+    target.exif = { hasExif: false };
+    target.isBigFile = file.size > 20 * 1024 * 1024 || width * height > 20_000_000;
+    target.status = 'queued';
+    target.stage = 'Scanned · Ready';
+    target.progress = 0;
+    target.storageKey = undefined;
+    target.outputName = undefined;
+    target.outputMime = undefined;
+    target.outputSize = undefined;
+    target.outputWidth = undefined;
+    target.outputHeight = undefined;
+    target.durationMs = undefined;
+    target.codecUsed = undefined;
+    target.metadataStripped = undefined;
+    target.error = undefined;
+    target.pdfPage = undefined;
+    target.pdfTotalPages = undefined;
+
+    updateQueueRow(target);
+    updateBatchAndCtaState();
+    navigateTo({ view: 'converter' });
+
+    void createSafeThumbnail(file, target.detectedFormat).then((url) => {
+      if (!url) return;
+      const stillPresent = items.find((x) => x.id === target.id);
+      if (!stillPresent) {
+        URL.revokeObjectURL(url);
+        return;
       }
+      if (stillPresent.thumbUrl) {
+        URL.revokeObjectURL(stillPresent.thumbUrl);
+      }
+      stillPresent.thumbUrl = url;
+      patchQueueRowThumb(stillPresent);
+    });
 
-      target.file = file;
-      target.name = file.name;
-      target.size = file.size;
-      target.detectedFormat = file.type === 'image/png' ? 'png' : 'jpeg';
-      target.width = width;
-      target.height = height;
-      target.rotation = 0;
-      target.exif = { hasExif: false };
-      target.isBigFile = file.size > 20 * 1024 * 1024 || width * height > 20_000_000;
-      target.status = 'queued';
-      target.stage = 'Scanned · Ready';
-      target.progress = 0;
-      target.storageKey = undefined;
-      target.outputName = undefined;
-      target.outputMime = undefined;
-      target.outputSize = undefined;
-      target.outputWidth = undefined;
-      target.outputHeight = undefined;
-      target.durationMs = undefined;
-      target.codecUsed = undefined;
-      target.metadataStripped = undefined;
-      target.error = undefined;
-      target.pdfPage = undefined;
-      target.pdfTotalPages = undefined;
-
-      updateQueueRow(target);
-      updateBatchAndCtaState();
-
-      void createSafeThumbnail(file, target.detectedFormat).then((url) => {
-        if (!url) return;
-        const stillPresent = items.find((x) => x.id === target.id);
-        if (!stillPresent) {
-          URL.revokeObjectURL(url);
-          return;
-        }
-        if (stillPresent.thumbUrl) {
-          URL.revokeObjectURL(stillPresent.thumbUrl);
-        }
-        stillPresent.thumbUrl = url;
-        patchQueueRowThumb(stillPresent);
-      });
-
-      showToast(
-        `Applied ${SCAN_FILTER_LABELS[filter]} scan (${width} × ${height} px) — ready to convert.`,
-      );
-    },
+    showToast(
+      `Saved ${SCAN_FILTER_META[filter].label} scan (${width} × ${height} px) back to queue.`,
+    );
   });
 }
 
@@ -2649,6 +2735,10 @@ function bindEvents(): void {
     folderInput?.click();
   });
 
+  document.getElementById('dropzone-scan-btn')?.addEventListener('click', () => {
+    navigateTo({ view: 'scanner' });
+  });
+
   photosInput?.addEventListener('change', () => {
     if (photosInput.files && photosInput.files.length > 0) {
       void addFiles(Array.from(photosInput.files));
@@ -2722,8 +2812,12 @@ function bindEvents(): void {
     if (!e.dataTransfer) return;
     void extractDroppedFiles(e.dataTransfer).then(async (dropped) => {
       if (dropped.length === 0) return;
-      await addFiles(dropped);
-      if (currentRoute.view === 'guide') navigateTo({ view: 'converter' });
+      if (currentRoute.view === 'scanner' && scannerController) {
+        await scannerController.importFilesToSession(dropped);
+      } else {
+        await addFiles(dropped);
+        if (currentRoute.view === 'guide') navigateTo({ view: 'converter' });
+      }
     });
   });
 
@@ -2748,12 +2842,16 @@ function bindEvents(): void {
     }
     if (pastedFiles.length > 0) {
       e.preventDefault();
-      void addFiles(pastedFiles).then(() => {
-        if (currentRoute.view === 'guide') navigateTo({ view: 'converter' });
-        showToast(
-          `Pasted ${pastedFiles.length} ${pastedFiles.length === 1 ? 'file' : 'files'} from clipboard.`,
-        );
-      });
+      if (currentRoute.view === 'scanner' && scannerController) {
+        void scannerController.importFilesToSession(pastedFiles);
+      } else {
+        void addFiles(pastedFiles).then(() => {
+          if (currentRoute.view === 'guide') navigateTo({ view: 'converter' });
+          showToast(
+            `Pasted ${pastedFiles.length} ${pastedFiles.length === 1 ? 'file' : 'files'} from clipboard.`,
+          );
+        });
+      }
     }
   });
 
@@ -3045,6 +3143,15 @@ function bindEvents(): void {
     }
   });
 
+  // Desktop Scanner toggle button
+  document.getElementById('scanner-nav-btn')?.addEventListener('click', () => {
+    if (currentRoute.view === 'scanner') {
+      navigateTo({ view: 'converter' });
+    } else {
+      navigateTo({ view: 'scanner' });
+    }
+  });
+
   // Desktop Guide toggle button
   document.getElementById('guide-toggle-btn')?.addEventListener('click', () => {
     if (currentRoute.view === 'guide') {
@@ -3126,6 +3233,15 @@ function bindEvents(): void {
   document.getElementById('mobile-install-btn')?.addEventListener('click', () => {
     setMobileMenuOpen(false);
     void handleInstallAction();
+  });
+
+  document.getElementById('mobile-scanner-btn')?.addEventListener('click', () => {
+    setMobileMenuOpen(false);
+    if (currentRoute.view === 'scanner') {
+      navigateTo({ view: 'converter' });
+    } else {
+      navigateTo({ view: 'scanner' });
+    }
   });
 
   document.getElementById('mobile-guide-btn')?.addEventListener('click', () => {

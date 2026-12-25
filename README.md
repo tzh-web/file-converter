@@ -33,14 +33,15 @@ PixelForge converts, resizes, strips metadata from, and packages images directly
 
 Additional processing controls include direct mobile **Choose Photos** (`accept="image/*"`) and **Take Photo** (`capture="environment"`) intake, one-tap **Quick Phone Presets** (`Phone Share JPG`, `Compact WebP`, `High-Res JPG`, `Scan → A4 PDF`), native **Share / Save** via Web Share API Level 2 (single and batch up to 10 files), flexible resizing (`original`, `fit`, `exact`, `percent` with `contain`, `cover`, or `stretch`), customizable matte background compositing for non-alpha targets, PDF page size presets (`Fit to Image`, `A4`, `A5`, `US Letter`), configurable PDF input render DPI (`150` / `200` / `300 DPI`), queue reordering (**Drag & Drop**, **Move Up/Down**, **Natural Sort 1→9**, **Reverse**) with per-page `90°` rotation, and header-slice EXIF/metadata inspection & stripping (with optional JPEG EXIF preservation).
 
-## Document Scanner
+## Document Scanner (CamScanner Studio)
 
-Turn photos of physical documents, receipts, whiteboards, or book pages into crisp, flat scans directly from any queue item—100% locally in your browser with zero new dependencies:
+Dedicated `#scanner` workspace engineered for fast, crisp physical-document scanning—100% locally in your browser with zero new dependencies:
 
-- **4-Corner Perspective Deskew:** Drag touch-friendly corner handles (or nudge with keyboard arrows) with automatic Sobel edge detection (`Auto-Detect`), `Full Frame` reset, and in-modal `90°` rotation.
-- **Projective Homography & Bilinear Resampling:** Pure TypeScript 3×3 perspective warp produces sharp, artifact-free text capped safely for mobile canvases (up to `3,200 px`).
-- **4 Document Enhancement Filters:** Switch live between **Original**, **Magic Color** (shadow removal & paper whitening while keeping colored ink vivid), **Grayscale** (background-whitened monochrome), and **B&W Scan** (adaptive Bradley-style thresholding exported as lossless PNG), with fine **Contrast** and **Brightness** sliders.
-- **Direct Workflow Integration:** Applying a scan replaces the queue item non-destructively with a `-scan` file ready for one-tap **`Scan → A4 PDF`**, any of the 11 output formats, or compilation in **Book & Merge Studio**.
+- **Hybrid WebGL2 + CV Worker Engine:** A dedicated Web Worker runs 5×5 Gaussian smoothing, luminance + chroma Canny non-maximum suppression, foreground paper segmentation, dominant line intersections, and closed-contour scoring (`src/engine/scanner.worker.ts`), while a 4-pass WebGL2 shader pipeline (`src/engine/scannerGpu.ts`) delivers instant perspective warping, morphological-Gaussian shadow removal, and unsharp-mask text sharpening (with automatic CPU worker fallback).
+- **Live Camera Viewfinder & Auto-Shutter:** Real-time border tracking with smoothed polygon overlay, toggleable **Single** / **Batch** capture modes, and a `0.8s` lock-ring **Auto-Shutter**—plus a clean device-file fallback when no camera is available.
+- **Precision Cropping & Vanishing-Point Rectification:** 4 corner handles + 4 edge midpoint pill handles with parallel edge shifting, **magnetic edge snap**, an **auto-dodging 2.5× magnifying loupe**, keyboard arrow nudging, `Rotate 90°`, and **Zhang & He** true aspect-ratio estimation paired with **Auto (3D)**, **A4**, **US Letter**, and **ID Card** chips.
+- **CamScanner 6-Filter Strip:** Switch live between **Original**, **Lighten / Docs**, **Magic Color** (default), **Grayscale**, **Crisp B&W**, and **Ink Saver** with **Contrast**, **Brightness**, **Text Sharpen** sliders, **Hold to Compare Original**, and **Apply Filter & Tone to All Pages**.
+- **OPFS Multi-Page Session & Direct Export:** Active multi-page decks persist automatically in OPFS (`pixelforge-scanner-session`) across tab switches and page reloads. Export directly to **Multi-Page PDF** (`A4` / `US Letter` / `Fit`, `Compact` / `Print` / `Max`), **Images ZIP**, **Native Share**, **Send Pages to Queue**, or **Open in Book Studio**—and click **Scan** on any Converter queue item to edit it in isolated single-item focus mode without disturbing your saved scan session.
 
 ## Book & Merge Studio
 

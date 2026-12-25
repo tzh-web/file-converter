@@ -10,7 +10,7 @@ export default defineConfig(({ command, mode }) => {
   ).trim();
 
   return {
-    base: './',
+    base: command === 'build' ? './' : '/',
     worker: {
       format: 'es',
     },

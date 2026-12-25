@@ -256,6 +256,18 @@ export function mountGuideView(
             <li>Already-compressed formats (JPG, PNG, WebP, AVIF, JXL, GIF, ICO, PDF) use store-only <span class="mono">ZipPassThrough</span>; BMP, TIFF, and SVG use Deflate compression.</li>
           </ul>
         </article>
+
+        <article class="guide-card">
+          <span class="badge mono">WebGL2 + Worker CV</span>
+          <h3>CamScanner Studio Workspace</h3>
+          <p>
+            Dedicated <strong>Scanner</strong> workspace (<span class="mono">#scanner</span>) combines a Web Worker Canny/chroma edge detector with a 4-pass WebGL2 shader pipeline (plus automatic CPU worker fallback).
+          </p>
+          <ul class="guide-list">
+            <li>Live Camera border tracking with toggleable <strong>0.8s Auto-Shutter</strong>, Batch capture, 4 corner + 4 midpoint handles, <strong>magnetic edge snap</strong>, and an <strong>auto-dodging 2.5× loupe</strong>.</li>
+            <li><strong>Zhang &amp; He</strong> aspect-ratio rectification, <strong>6 scan filters</strong> (default <em>Magic Color</em>), <strong>Hold to Compare</strong>, and persistent multi-page <strong>OPFS</strong> decks with direct PDF/ZIP/Share export.</li>
+          </ul>
+        </article>
       </div>
 
       <article class="guide-card">
